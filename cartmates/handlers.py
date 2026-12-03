@@ -22,13 +22,14 @@ from cartmates.store import db
 from cartmates.swiggy import catalog
 from cartmates.swiggy.auth import SwiggyAuth
 from cartmates.swiggy.client import SwiggyClient
+from cartmates.swiggy.names import MOBILE_BUTTON_MAX
 from cartmates.swiggy.errors import LoggedOut, LoggedOutAfterChanges, LoginError, SwiggyToolError, SwiggyUnavailable
 from cartmates.telegram.events import CallbackTap, CleanupPending, Event, Message, Recover
 from cartmates.telegram.outbox import Buttons, Outbox
 
 log = logging.getLogger(__name__)
 
-# (command, description, in the menu?). The menu and /help show the first five; the rest still work when typed.
+# (command, description, in the menu?). The menu and /help show the ones marked True; the rest still work when typed.
 COMMANDS = [
     ("help", "what I am and how to talk to me", True),
     ("list", "show the queue", True),
@@ -37,10 +38,10 @@ COMMANDS = [
     ("status", "Swiggy login and delivery address", True),
     ("track", "[id] live delivery status", False),
     ("history", "[id] past orders", False),
-    ("login", "log in to Swiggy", False),
+    ("login", "log in to Swiggy", True),
     ("resolve", "<id> placed|failed, clear an unknown order", False),
 ]
-HIDDEN_LINE = "Also: /track, /history, /login, /resolve"
+HIDDEN_LINE = "Also: /track, /history, /resolve"
 REMOVED = {
     "add": 'Just @mention me in plain words, e.g. "add 2 milk".',
     "remove": 'Just @mention me in plain words, e.g. "remove the eggs".',
@@ -352,7 +353,7 @@ class Handlers:
             await self.outbox.answer_tap(tap.tap_id)
             return
         if choice[:1] == "m" and choice[1:].isdigit():  # "More options": same message, next page, no model call
-            await self.outbox.edit(tap.chat_id, tap.message_id, p["question"],
+            await self.outbox.edit(tap.chat_id, tap.message_id, pending.variant_text(p["question"], p["options"]),
                                    pending.variant_buttons(question["id"], p["options"], int(choice[1:])))
             await self.outbox.answer_tap(tap.tap_id)
             return
@@ -399,30 +400,41 @@ class Handlers:
         labels = [_address_label(a) for a in saved]
         rows: Buttons = []
         for a, label in zip(saved, labels):
-            if labels.count(label) > 1 and a.get("area"):
-                label = f"{label} · {a['area']}"
+            extra = address.hint(a) or (a.get("area", "") if labels.count(label) > 1 else "")
             data = f"a:{a['id']}"
             if len(data.encode()) > 64:
                 log.warning("address button skipped: callback data over 64 bytes")
                 continue
             mark = "✓ " if current and address.same(a["id"], current) else ""
-            rows.append([(mark + label, data)])
+            head = (mark + label)[:MOBILE_BUTTON_MAX]
+            room = MOBILE_BUTTON_MAX - len(head) - 3  # " · " before the hint
+            if extra and room >= 4:  # the label always shows in full; only the hint is cut to fit a phone
+                extra = extra if len(extra) <= room else extra[:room - 1].rstrip() + "…"
+                head = f"{head} · {extra}"
+            rows.append([(head, data)])
         return rows
 
     @staticmethod
     def _address_message(label: str | None) -> str:
         return f"Delivery address: {label or 'unknown'}\nTap one to switch."
 
+    async def _post_address_picker(self, chat_id: int, reply_to: int | None, lead: str = "") -> bool:
+        """The /address message with its buttons. False when the account has no saved address."""
+        saved = await catalog.list_addresses(self.swiggy)
+        if not saved:
+            return False
+        current = self._address()
+        mine = next((a for a in saved if current and address.same(a["id"], current)), None)
+        label = address.with_hint(_address_label(mine), mine) if mine else None
+        await self.outbox.send(chat_id, lead + self._address_message(label), reply_to=reply_to,
+                               buttons=self._address_buttons(saved, current))
+        return True
+
     async def _address_cmd(self, event: Message) -> str | None:
         if not self.swiggy:
             return "Swiggy isn't set up."
-        saved = await catalog.list_addresses(self.swiggy)
-        current = self._address()
-        mine = next((a for a in saved if current and address.same(a["id"], current)), None)
-        if not saved:
+        if not await self._post_address_picker(event.chat_id, event.message_id):
             return "No saved addresses found in the Swiggy account."
-        await self.outbox.send(event.chat_id, self._address_message(_address_label(mine) if mine else None),
-                               reply_to=event.message_id, buttons=self._address_buttons(saved, current))
         return None
 
     async def _on_address_tap(self, tap: CallbackTap) -> None:
@@ -533,8 +545,11 @@ class Handlers:
         warn = (f"\nWARNING: order #{unknown['id']} is unknown. Check the Swiggy app, then "
                 f"/resolve {unknown['id']} placed|failed") if unknown else ""
         members = self.conn.execute("SELECT count(*) FROM members").fetchone()[0]
+        login_text = kv.get("auth_state")
+        if login_text == "logged_in" and self.auth and self.auth.access_expired():
+            login_text = "logged in (needs a refresh; /login checks it)"
         return (
-            f"Swiggy login: {kv.get('auth_state')}\n"
+            f"Swiggy login: {login_text}\n"
             f"Swiggy address: {await self._address_text()}\n"
             f"Queue version: {kv.get('queue_version')}\n"
             f"Open order: {open_text}\n"
@@ -549,7 +564,9 @@ class Handlers:
         if not (self.swiggy and self.auth and self.auth.logged_in()):
             return "unknown (log in)"
         try:
-            return await catalog.address_label(self.swiggy, current, self.conn) or "unknown"
+            saved = await catalog.list_addresses(self.swiggy)
+            mine = next((a for a in saved if address.same(a["id"], current)), None)
+            return address.with_hint(_address_label(mine), mine) if mine else "unknown"
         except (LoggedOut, SwiggyUnavailable):
             return "unknown (log in)"  # /status must not start a login or fail
 
@@ -570,7 +587,15 @@ class Handlers:
         if not self.auth:
             return "Swiggy isn't set up."
         if self.auth.logged_in():
-            return "Already logged in to Swiggy."
+            if not self.auth.access_expired():
+                return "Already logged in to Swiggy."
+            try:  # make sure the login really works; a rejected refresh logs out, then we start a login
+                await self.auth.force_refresh()
+                return "Already logged in to Swiggy."
+            except LoggedOut:
+                pass
+            except SwiggyUnavailable:
+                return UNAVAILABLE
         login = self._pending_login() or await self._create_login(event.user_id)
         await self._post_login(event.chat_id, login["payload"]["url"], reply_to=event.message_id)
         return None
@@ -632,6 +657,11 @@ class Handlers:
         self.conn.execute("DELETE FROM pending WHERE id=?", (login["id"],))
         await self.outbox.send(event.chat_id, f"Logged in to Swiggy ✅ (by {event.display_name})",
                                reply_to=event.message_id)
+        if not self._address():
+            try:
+                await self._post_address_picker(event.chat_id, None, "Pick a delivery address so I can search Swiggy.\n")
+            except Exception:
+                log.exception("could not post the address picker after login")
         try:
             await self.outbox.delete(event.chat_id, event.message_id)
         except Exception:

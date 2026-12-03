@@ -13,7 +13,7 @@ import pytest
 from cryptography.fernet import Fernet
 
 from cartmates.domain import address
-from cartmates.handlers import LOGIN_STEPS, Handlers
+from cartmates.handlers import LOGIN_STEPS, UNAVAILABLE, Handlers, menu_commands
 from cartmates.lane import Lane
 from cartmates.store import db
 from cartmates.store.secrets import SecretStore
@@ -34,6 +34,7 @@ class FakeAuthServer:
         self.requests: list[tuple[str, dict]] = []
         self.refresh_status = 200
         self.code_status = 200
+        self.error_body = None  # (kind, content) overrides the default error body
         self.counter = 0
 
     def __call__(self, request: httpx.Request) -> httpx.Response:
@@ -46,6 +47,8 @@ class FakeAuthServer:
         self.requests.append((form["grant_type"], form))
         status = self.code_status if form["grant_type"] == "authorization_code" else self.refresh_status
         if status != 200:
+            if self.error_body is not None:
+                return httpx.Response(status, text=self.error_body)
             return httpx.Response(status, json={"error": "invalid_grant"})
         self.counter += 1
         return httpx.Response(200, json={
@@ -277,6 +280,43 @@ def test_refresh_failure_logs_out(rig):
     assert len(rig.server.requests) == 1
 
 
+def test_refresh_400_logs_error_and_description_and_params_once(rig, caplog):
+    rig.seed(access="acc-secret-value-1", refresh="ref-secret-value-1", expires_in=10)
+    rig.server.refresh_status = 400
+    rig.server.error_body = json.dumps({"error": "invalid_grant", "error_description": "refresh token expired"})
+    with caplog.at_level(logging.INFO, logger="cartmates.swiggy.auth"):
+        with pytest.raises(LoggedOut):
+            asyncio.run(rig.auth.access_token())
+    msgs = [r.getMessage() for r in caplog.records if r.levelname == "WARNING"]
+    assert any("HTTP 400" in m and "error=invalid_grant" in m and "error_description=refresh token expired" in m
+               for m in msgs)
+    info = [r.getMessage() for r in caplog.records if r.levelname == "INFO"]
+    assert info == ["refresh request params: grant_type, refresh_token, client_id, resource"]
+    assert "ref-secret-value-1" not in caplog.text and "acc-secret-value-1" not in caplog.text
+
+
+def test_refresh_non_json_body_is_truncated_and_token_redacted(rig, caplog):
+    rig.seed(access="acc-secret-value-1", refresh="ref-secret-value-1", expires_in=10)
+    rig.server.refresh_status = 400
+    rig.server.error_body = "bad request token=" + "A1b2C3d4E5" * 5 + " " + "x" * 400
+    with caplog.at_level(logging.INFO, logger="cartmates.swiggy.auth"):
+        with pytest.raises(LoggedOut):
+            asyncio.run(rig.auth.access_token())
+    assert "<redacted>" in caplog.text and "A1b2C3d4E5" not in caplog.text
+    assert "x" * 100 not in caplog.text
+    assert "ref-secret-value-1" not in caplog.text and "acc-secret-value-1" not in caplog.text
+
+
+def test_code_exchange_failure_logs_error_fields(rig, caplog):
+    rig.server.code_status = 400
+    rig.server.error_body = json.dumps({"error": "invalid_grant", "error_description": "code used"})
+    with caplog.at_level(logging.WARNING, logger="cartmates.swiggy.auth"):
+        with pytest.raises(LoginError):
+            asyncio.run(rig.auth.finish_login(f"{REDIRECT_URI}?code=old&state=S", "S", "v"))
+    assert "error=invalid_grant" in caplog.text and "error_description=code used" in caplog.text
+    assert "code=old" not in caplog.text
+
+
 # ---- MCP client ----
 
 def test_search_parses_text_block_and_sends_bearer(rig):
@@ -433,7 +473,8 @@ def test_address_while_logged_out_is_parked_then_replayed_after_paste(rig):
     texts = f.texts()
     assert texts[3] == "Logged in to Swiggy ✅ (by Rohan)"
     assert texts[4].startswith("Delivery address: Flat 12")
-    assert [b[0][0] for b in f.outbox.sent[4].buttons] == ["Office", "✓ Flat 12"]
+    assert [b[0][0] for b in f.outbox.sent[4].buttons] == ["Office · 1 Test Lane, Faketown",
+                                                                 "✓ Flat 12 · 2 Test Road, Fake…"]  # hint cut to fit 30 chars
     assert f.outbox.sent[4].reply_to == 20  # the replay answers the original message
     assert f.outbox.deleted == [(GROUP, 21)]
     assert pending_login(rig.conn) is None
@@ -494,6 +535,73 @@ def test_repeat_login_resends_the_same_link_and_logged_in_says_so(rig):
     assert rig.conn.execute("SELECT count(*) FROM pending").fetchone()[0] == 1
     assert t[4] == "Already logged in to Swiggy."
     assert len(rig.server.of("register")) == 1
+
+
+def _login_flow(rig, texts=("/login",), address_id=ADDRESS):
+    async def go():
+        async with Flow(rig, address_id) as f:
+            for i, t in enumerate(texts):
+                await f.say(command(t, message_id=30 + i))
+            return f
+    return asyncio.run(go())
+
+
+def test_login_with_a_valid_token_says_so_without_a_token_request(rig):
+    rig.seed()
+    f = _login_flow(rig)
+    assert f.texts() == ["Already logged in to Swiggy."]
+    assert rig.server.requests == []
+
+
+def test_login_with_expired_token_refreshes_and_says_logged_in(rig):
+    rig.seed(access="old", expires_in=-60)
+    f = _login_flow(rig)
+    assert f.texts() == ["Already logged in to Swiggy."]
+    assert len(rig.server.of("refresh_token")) == 1
+    assert rig.auth._load()["access_token"] == "access-1"
+    assert kv(rig.conn, "auth_state") == "logged_in"
+
+
+def test_login_with_expired_token_and_rejected_refresh_posts_the_login(rig):
+    rig.seed(access="old", expires_in=-60)
+    rig.server.refresh_status = 400
+    f = _login_flow(rig)
+    t = f.texts()
+    assert t[0] == LOGIN_STEPS and t[1].startswith("https://")
+    assert kv(rig.conn, "auth_state") == "logged_out"
+    assert not rig.auth.logged_in()
+    assert pending_login(rig.conn) is not None
+
+
+def test_login_with_expired_token_and_swiggy_unreachable_stays_logged_in(rig):
+    rig.seed(access="old", expires_in=-60)
+
+    def boom(request):
+        raise httpx.ConnectError("down")
+    rig.auth._transport = httpx.MockTransport(boom)
+    f = _login_flow(rig)
+    assert f.texts() == [UNAVAILABLE]
+    assert rig.auth.logged_in()
+    assert pending_login(rig.conn) is None
+
+
+def test_status_flags_an_expired_access_token_without_a_request(rig):
+    rig.seed(access="old", expires_in=-60)
+    rig.auth.sync_state()
+    f = _login_flow(rig, ["/status"], address_id=None)  # no pinned address, so no label lookup
+    assert "Swiggy login: logged in (needs a refresh; /login checks it)" in f.texts()[0]
+    assert rig.server.requests == []
+
+
+def test_status_with_a_valid_token_is_plain_logged_in(rig):
+    rig.seed()
+    rig.auth.sync_state()
+    f = _login_flow(rig, ["/status"])
+    assert "Swiggy login: logged_in\n" in f.texts()[0]
+
+
+def test_menu_includes_login():
+    assert "login" in [name for name, _ in menu_commands()]
 
 
 def test_status_shows_login_and_address_label(rig):

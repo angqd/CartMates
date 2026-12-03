@@ -241,7 +241,8 @@ class Toolbox:
             "question": question, "options": options, "picked": len(picks), "qty": qty, "owners": owners,
             "original_text": str(args.get("original_text") or "")})
         try:
-            sent_id = await self.outbox.send(self.chat_id, question, reply_to=self.reply_to,
+            sent_id = await self.outbox.send(self.chat_id, pending.variant_text(question, options),
+                                             reply_to=self.reply_to,
                                              buttons=pending.variant_buttons(pending_id, options))
         except Exception:  # nobody can answer a question that never posted: don't leave its row behind
             pending.delete(self.conn, pending_id)

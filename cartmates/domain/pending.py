@@ -4,7 +4,7 @@ import sqlite3
 from datetime import datetime, timedelta, timezone
 
 from cartmates.domain.queue import name_of, now_iso, rupees
-from cartmates.swiggy.names import button_labels
+from cartmates.swiggy.names import button_labels, option_lines
 
 VARIANT_TTL = timedelta(minutes=30)
 PAGE_SIZE = 4
@@ -36,13 +36,18 @@ def page_count(options: list[dict]) -> int:
     return max(1, -(-len(options) // PAGE_SIZE))
 
 
+def variant_text(question: str, options: list[dict]) -> str:
+    """The question with every option written out in full, so nothing is cut off on a phone."""
+    return f"{question}\n\n{option_lines(options, rupees)}"
+
+
 def variant_buttons(pending_id: int, options: list[dict], page: int = 0) -> list[list[tuple[str, str]]]:
     """One page of options, then "More options" (when there are several pages) and "None of these".
     Callbacks: v:<id>:<option index in the full list>, v:<id>:m<page to show>, v:<id>:x."""
     page = page if 0 <= page < page_count(options) else 0
     first = page * PAGE_SIZE
-    shown = options[first:first + PAGE_SIZE]
-    rows = [[(label, f"v:{pending_id}:{first + i}")] for i, label in enumerate(button_labels(shown, rupees))]
+    labels = button_labels(options, rupees)[first:first + PAGE_SIZE]  # numbered over the whole list, like the text
+    rows = [[(label, f"v:{pending_id}:{first + i}")] for i, label in enumerate(labels)]
     if len(options) > PAGE_SIZE:
         rows.append([("More options ▸", f"v:{pending_id}:m{(page + 1) % page_count(options)}")])
     rows.append([("None of these", f"v:{pending_id}:x")])

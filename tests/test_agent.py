@@ -229,9 +229,10 @@ def test_ask_variant_sends_buttons_and_the_turn_goes_on_to_a_summary(rig):
         "Question #1 sent; keep going with the other items, then write one short summary reply."
     msg, summary = f.outbox.sent
     assert summary.text == "Pick one above." and summary.buttons is None
-    assert msg.text == "Which one?" and msg.reply_to == 10
-    assert msg.buttons == [[("Farmfresh Toned Milk · 500 ml x 4 · ₹116", "v:1:0")],
-                           [("Meadow Oat Drink · 200 ml · ₹40", "v:1:1")],
+    assert msg.text == ("Which one?\n\n1) Farmfresh Toned Milk · 500 ml x 4 · ₹116\n"
+                        "2) Meadow Oat Drink · 200 ml · ₹40") and msg.reply_to == 10
+    assert msg.buttons == [[("1) Farmfr… · 500 ml x 4 · ₹116", "v:1:0")],
+                           [("2) Meadow Oat… · 200 ml · ₹40", "v:1:1")],
                            [("None of these", "v:1:x")]]
     row = rig.conn.execute("SELECT * FROM pending").fetchone()
     payload = json.loads(row["payload_json"])
@@ -356,7 +357,9 @@ def test_ask_variant_with_two_picks_pages_the_rest_of_the_search(rig):
     f = run(go())
     (msg,) = [m for m in f.outbox.sent if m.buttons]
     assert [b[0][0] for b in msg.buttons[:4]] == [
-        "Pudina · 40 g · ₹31", "Sour Cream · 40 g · ₹34", "Cheese · 40 g · ₹32", "Cheese · 80 g · ₹50"]
+        "1) Pudina · 40 g · ₹31", "2) Sour Cream · 40 g · ₹34", "3) Cheese · 40 g · ₹32", "4) Cheese · 80 g · ₹50"]
+    assert all(len(b[0][0]) <= 30 for b in msg.buttons)
+    assert "1) SuperYou Chips - Pudina · 40 g · ₹31" in msg.text  # the full short name is in the text
     assert [b[0][1] for b in msg.buttons] == ["v:1:0", "v:1:1", "v:1:2", "v:1:3", "v:1:m1", "v:1:x"]
     assert msg.buttons[4][0][0] == "More options ▸" and msg.buttons[5][0][0] == "None of these"
     payload = json.loads(rig.conn.execute("SELECT payload_json FROM pending").fetchone()[0])
@@ -374,11 +377,13 @@ def test_more_edits_the_same_message_and_wraps_after_the_last_page(rig):
             return f
     f = run(go())
     assert len(f.llm.sent) == 3  # no model call for More
-    assert [e[:3] for e in f.outbox.edited] == [(GROUP, 77, "Which chips?")] * 3
+    # paging keeps the full numbered list in the text, not just the question
+    assert [e[:2] for e in f.outbox.edited] == [(GROUP, 77)] * 3
+    assert all(e[2].startswith("Which chips?\n\n1) SuperYou Chips - Pudina") for e in f.outbox.edited)
     page2, page3, page1 = f.outbox.edited_buttons
     assert [b[0][1] for b in page2] == ["v:1:4", "v:1:5", "v:1:6", "v:1:7", "v:1:m2", "v:1:x"]
     assert [b[0][1] for b in page3] == ["v:1:8", "v:1:9", "v:1:10", "v:1:11", "v:1:m0", "v:1:x"]  # last page: More wraps
-    assert page1[0][0][0] == "Pudina · 40 g · ₹31" and page1[4][0][1] == "v:1:m1"
+    assert page1[0][0][0] == "1) Pudina · 40 g · ₹31" and page1[4][0][1] == "v:1:m1"
     assert rig.conn.execute("SELECT count(*) FROM pending").fetchone()[0] == 1  # still open
     assert lines(rig.conn) == []
 

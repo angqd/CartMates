@@ -51,10 +51,10 @@ def test_five_items_add_two_ask_two_report_one_missing_and_one_summary(rig):
     assert f.tool_output(3, "s-puree") == 'No results for "tomato puree".'
     assert f.tool_output(3, "q-pasta").startswith("Question #1 sent")
     pasta, cheese, summary = f.outbox.sent
-    assert (pasta.text, cheese.text, summary.text) == (PASTA, CHEESE, SUMMARY)
+    assert (pasta.text.split("\n")[0], cheese.text.split("\n")[0], summary.text) == (PASTA, CHEESE, SUMMARY)
     assert summary.buttons is None and f.outbox.sent[-1] is summary
     assert [b[0][1] for b in pasta.buttons] == ["v:1:0", "v:1:1", "v:1:x"]  # its own search: milk and oat only
-    assert cheese.buttons[0][0][0].startswith("Pudina") and cheese.buttons[1][0][0].startswith("Cheese")
+    assert cheese.buttons[0][0][0].startswith("1) Pudina") and cheese.buttons[1][0][0].startswith("2) Cheese")
     assert cheese.buttons[0][0][1] == "v:2:0" and cheese.buttons[-1][0][1] == "v:2:x"
     options = {r["id"]: [o["sku"] for o in json.loads(r["payload_json"])["options"]]
                for r in rig.conn.execute("SELECT id, payload_json FROM pending")}
@@ -88,7 +88,7 @@ def test_a_turn_that_only_asks_gets_a_code_built_summary_not_an_empty_message(ri
             await f.ask("pasta and cheese")
             return f
     f = run(go())
-    assert f.texts() == [PASTA, CHEESE, "Pick an option above."]
+    assert [t.split("\n")[0] for t in f.texts()] == [PASTA, CHEESE, "Pick an option above."]
     assert rows_last(rig) == "Pick an option above."
 
 
@@ -109,14 +109,14 @@ def rows_last(rig):
 def test_a_question_that_fails_to_send_mid_list_keeps_the_earlier_ones(rig):
     async def go():
         async with AgentFlow(rig, [searches_round(), use(add_garlic(), ask_pasta(), ask_cheese())]) as f:
-            f.outbox.fail_sends(connect_error(), when=lambda sent: sent.text == CHEESE)
+            f.outbox.fail_sends(connect_error(), when=lambda sent: sent.text.startswith(CHEESE))
             await f.ask(f"add all these ingredients: {ITEMS}")
             first = f.outbox.sent[0]
             await f.tap(first.buttons[0][0][1])
             return f
     f = run(go())
     pasta, reply = f.outbox.sent[0], f.outbox.sent[1]
-    assert pasta.text == PASTA
+    assert pasta.text.startswith(PASTA)
     assert reply.text.startswith("Done so far: added #1 ")
     assert f'asked Priya "{PASTA}" (question #1)' in reply.text and "connection problem" in reply.text
     assert CHEESE not in reply.text
@@ -129,7 +129,7 @@ def test_a_question_that_fails_to_send_mid_list_keeps_the_earlier_ones(rig):
 def test_a_failed_question_leaves_the_earlier_one_open_until_tapped(rig):
     async def go():
         async with AgentFlow(rig, [searches_round(), use(ask_pasta(), ask_cheese())]) as f:
-            f.outbox.fail_sends(connect_error(), when=lambda sent: sent.text == CHEESE)
+            f.outbox.fail_sends(connect_error(), when=lambda sent: sent.text.startswith(CHEESE))
             await f.ask("pasta and cheese")
             return f
     f = run(go())
@@ -179,5 +179,5 @@ def test_propose_order_still_ends_the_turn_after_questions(rig):
             return f
     f = run(go())
     assert len(f.llm.sent) == 2
-    assert f.outbox.sent[0].text == PASTA and len(f.outbox.sent) == 2  # the question and the scope question
+    assert f.outbox.sent[0].text.startswith(PASTA) and len(f.outbox.sent) == 2  # the question and the scope question
     assert pending_count(rig.conn) == 2

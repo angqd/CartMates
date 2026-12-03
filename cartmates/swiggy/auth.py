@@ -11,7 +11,9 @@ Never log a token, code, verifier or pasted URL.
 import asyncio
 import base64
 import hashlib
+import json
 import logging
+import re
 import secrets
 import sqlite3
 import time
@@ -32,6 +34,25 @@ SCOPE = "mcp:tools mcp:resources mcp:prompts"
 REFRESH_MARGIN = 300  # refresh when less than 5 minutes are left
 
 
+_TOKENISH = re.compile(r"[A-Za-z0-9._~+/=-]{20,}")
+
+
+def _redact(text: str) -> str:
+    return _TOKENISH.sub("<redacted>", text)
+
+
+def _describe_error(resp: httpx.Response) -> str:
+    """The status plus the OAuth error fields (or a redacted 200-char body head). Never a token."""
+    try:
+        body = resp.json()
+    except ValueError:
+        body = None
+    if isinstance(body, dict) and ("error" in body or "error_description" in body):
+        parts = [f"{k}={_redact(str(body[k])[:200])}" for k in ("error", "error_description") if k in body]
+        return f"HTTP {resp.status_code} " + " ".join(parts)
+    return f"HTTP {resp.status_code} body={_redact(resp.text[:200])!r}"
+
+
 def _challenge(verifier: str) -> str:
     digest = hashlib.sha256(verifier.encode()).digest()
     return base64.urlsafe_b64encode(digest).decode().rstrip("=")
@@ -46,6 +67,7 @@ class SwiggyAuth:
         self._transport = transport
         self._clock = clock
         self._refresh_lock = asyncio.Lock()
+        self._logged_refresh_params = False
 
     # ---- token store ----
 
@@ -63,6 +85,11 @@ class SwiggyAuth:
     def logged_in(self) -> bool:
         data = self._load()
         return bool(data.get("refresh_token") or data.get("access_token"))
+
+    def access_expired(self) -> bool:
+        """True when the stored access token is missing, expired or inside the refresh margin. Local only."""
+        data = self._load()
+        return not data.get("access_token") or data.get("expires_at", 0) - self._clock() <= REFRESH_MARGIN
 
     def sync_state(self) -> str:
         """Set kv auth_state from the stored tokens. Local only; no network."""
@@ -131,6 +158,8 @@ class SwiggyAuth:
             "code_verifier": verifier,
             "resource": RESOURCE,
         })
+        if not resp.is_success:
+            log.warning("swiggy code exchange failed: %s", _describe_error(resp))
         if resp.status_code in (400, 401):
             raise LoginError("Swiggy rejected that code. Codes last 2 minutes and work once; "
                              "open the login link again and reply faster.")
@@ -183,12 +212,18 @@ class SwiggyAuth:
             if not data.get("refresh_token"):
                 self._log_out()
                 raise LoggedOut("no refresh token")
-            resp = await self._post(f"{AUTH_BASE}/token", data={
+            params = {
                 "grant_type": "refresh_token",
                 "refresh_token": data["refresh_token"],
                 "client_id": data["client_id"],
                 "resource": RESOURCE,
-            })
+            }
+            if not self._logged_refresh_params:
+                self._logged_refresh_params = True
+                log.info("refresh request params: %s", ", ".join(params))  # names only
+            resp = await self._post(f"{AUTH_BASE}/token", data=params)
+            if not resp.is_success:
+                log.warning("swiggy refresh failed: %s", _describe_error(resp))
             if resp.status_code in (400, 401):
                 log.warning("swiggy refresh rejected (HTTP %s); logged out", resp.status_code)
                 self._log_out()

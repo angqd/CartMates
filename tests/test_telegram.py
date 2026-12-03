@@ -181,12 +181,12 @@ def test_status_with_no_members(conn):
     assert out.sent[0].reply_to == 10
 
 
-def test_help_lists_exactly_the_five_menu_commands(conn):
+def test_help_lists_exactly_the_menu_commands(conn):
     out = run_updates(conn, [make_update("/help", entities=cmd("/help"))])
     lines = out.sent[0].text.splitlines()
     listed = [l.split(" - ")[0] for l in lines if l.startswith("/")]
-    assert listed == ["/help", "/list", "/order", "/address", "/status"]
-    assert "Also: /track, /history, /login, /resolve" in lines
+    assert listed == ["/help", "/list", "/order", "/address", "/status", "/login"]
+    assert "Also: /track, /history, /resolve" in lines
     assert not re.search(r"/(add|remove|search)\b", out.sent[0].text)
 
 

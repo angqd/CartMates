@@ -97,7 +97,7 @@ def test_a_question_send_that_fails_once_goes_out_on_retry(rig):
         await lane.stop()
     run(go())
     assert naps == [1.0]
-    assert bot.calls == ["Which milk?", "Which milk?", "Added two; pick milk above."]  # question failed once, then delivered
+    assert [c.split("\n")[0] for c in bot.calls] == ["Which milk?", "Which milk?", "Added two; pick milk above."]  # question failed once, then delivered
     assert len(lines(rig.conn)) == 2 and pending_count(rig.conn) == 1
     assert rig.conn.execute("SELECT message_id FROM pending").fetchone()[0] == 502
     assert [role for role, _ in memory_rows(rig.conn)] == ["user", "action", "action", "action", "assistant"]

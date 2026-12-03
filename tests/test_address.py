@@ -14,10 +14,10 @@ NEW = "addr2__NEWsuffix"
 def fake_addresses(extra=()):
     base = [
         {"id": ADDRESS, "addressTag": "Flat 12", "addressCategory": "Home", "area": "Faketown",
-         "addressLine": "SECRET LINE 1", "phoneNumber": "9999999999", "latitude": 1.5, "longitude": 2.5,
+         "addressLine": "SECRET NAME: 12 Fake Street, Faketown, Fakestate 000000", "phoneNumber": "9999999999", "latitude": 1.5, "longitude": 2.5,
          "name": "SECRET NAME"},
         {"id": NEW, "addressTag": "", "addressCategory": "Other", "area": "Mockville",
-         "addressLine": "SECRET LINE 2", "phoneNumber": "9999999999", "latitude": 3.5, "longitude": 4.5,
+         "addressLine": "SECRET NAME: Mock Tower, Mockville", "phoneNumber": "9999999999", "latitude": 3.5, "longitude": 4.5,
          "name": "SECRET NAME"},
     ]
     return base + list(extra)
@@ -67,25 +67,42 @@ def test_helper_reads_kv_only(conn):
 def test_address_lists_every_page_with_labels_and_tick(env):
     run(env.say("/address"))
     sent = env.outbox.sent[-1]
-    assert "Flat 12" in sent.text
-    assert [b[0][0] for b in sent.buttons] == ["✓ Flat 12", "Other"]
+    assert "Delivery address: Flat 12 · 12 Fake Street" in sent.text
+    assert [b[0][0] for b in sent.buttons] == ["✓ Flat 12 · 12 Fake Street", "Other · Mock Tower, Mockville"]
     assert [b[0][1] for b in sent.buttons] == [f"a:{ADDRESS}", f"a:{NEW}"]
     assert env.swiggy.n("get_addresses") == 2  # two pages
     blob = json.dumps([sent.text, sent.buttons])
-    for secret in ("SECRET", "9999999999", "1.5", "2.5", "3.5"):
+    for secret in ("SECRET", "Fakestate", "9999999999", "1.5", "2.5", "3.5"):
         assert secret not in blob
 
 
 def test_equal_labels_get_the_area(env):
     env.swiggy.saved = fake_addresses([{"id": "addr3", "addressTag": "Flat 12", "area": "Elsewhere"}])
     run(env.say("/address"))
-    assert [b[0][0] for b in buttons(env)] == ["✓ Flat 12 · Faketown", "Other", "Flat 12 · Elsewhere"]
+    assert [b[0][0] for b in buttons(env)] == ["✓ Flat 12 · 12 Fake Street", "Other · Mock Tower, Mockville", "Flat 12 · Elsewhere"]
 
 
 def test_overlong_callback_data_is_skipped(env):
     env.swiggy.saved = fake_addresses([{"id": "x" * 70, "addressTag": "Huge"}])
     run(env.say("/address"))
+    assert [b[0][0] for b in buttons(env)] == ["✓ Flat 12 · 12 Fake Street", "Other · Mock Tower, Mockville"]
+
+
+def test_hint_drops_name_prefix_cuts_at_a_word_and_falls_back(env):
+    h = address.hint
+    assert h({"addressLine": "Asha Rao: 4B Lotus Heights, Main Road, Indiranagar"}) == "4B Lotus Heights, Main"
+    assert h({"addressLine": "x" * 45 + ": Tower, Road"}) == "x" * 24  # prefix too long: kept, then cut
+    assert h({"addressLine": "Unbroken" * 6}) == ("Unbroken" * 6)[:24]
+    env.swiggy.saved = [{"id": ADDRESS, "addressTag": "Flat 12"}, {"id": NEW, "addressTag": "Other", "addressLine": ""}]
+    run(env.say("/address"))
     assert [b[0][0] for b in buttons(env)] == ["✓ Flat 12", "Other"]
+    assert env.outbox.sent[-1].text.startswith("Delivery address: Flat 12\n")
+
+
+def test_buttons_stay_within_button_max(env):
+    env.swiggy.saved = [{"id": ADDRESS, "addressTag": "T" * 80, "addressLine": "a b c d e f g h i j k l m n o"}]
+    run(env.say("/address"))
+    assert len(buttons(env)[0][0][0]) <= 60
 
 
 def test_address_is_in_help(env):
@@ -148,9 +165,9 @@ def test_status_shows_the_new_label(env):
         def logged_in(self):
             return True
     env.h.auth = Auth()
-    assert "Swiggy address: Flat 12" in run(env.say("/status"))
+    assert "Swiggy address: Flat 12 · 12 Fake Street\n" in run(env.say("/status"))
     run(env.tap(f"a:{NEW}"))
-    assert "Swiggy address: Other" in run(env.say("/status"))
+    assert "Swiggy address: Other · Mock Tower, Mockville" in run(env.say("/status"))
 
 
 def test_tampered_or_stale_id_is_rejected(env):
