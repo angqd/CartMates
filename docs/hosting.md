@@ -184,3 +184,77 @@ Only if the data itself is wrong. You lose every write made since that backup.
    docker compose -f compose.yml -f compose.prod.yml logs --tail 40 cartmates
    ```
 4. Check `/status` and `/list` in the group. Delete `data/damaged-*` once you are sure.
+
+## Infrastructure (CloudFormation)
+
+`infra/cartmates.yaml` defines all the AWS pieces in one stack:
+
+- the server: EC2 (`t3.small`, Ubuntu 24.04, 20 GB encrypted root, IMDSv2 only, CPU credits
+  `standard`), its SSM-only IAM role, and a security group with no inbound rules;
+- a separate encrypted **data volume** mounted at `/opt/cartmates/data`, tagged `Backup=daily`;
+- a DLM policy that snapshots it daily at 18:30 UTC (00:00 IST) and keeps 7;
+- the GitHub OIDC provider (optional) and the deploy role CI assumes: SSM Run Command with
+  `AWS-RunShellScript` on instances tagged `Name=cartmates`, nothing else;
+- the `cartmates-monthly` budget ($5, email at 80% actual and 100% forecast).
+
+On first boot the server's user data adds swap, installs Docker, clones the repo into
+`/opt/cartmates`, formats the data volume only if it is blank, mounts it, and installs the nightly
+backup cron. It is done when `/var/lib/cloud/instance/cartmates-ready` exists (log:
+`/var/log/cloud-init-output.log`). Then do First-time setup steps 2, 3 and 5; skip 1 and 4.
+
+Look up the current Ubuntu AMI, then create or update the stack:
+
+```sh
+aws ssm get-parameter --name /aws/service/canonical/ubuntu/server/24.04/stable/current/amd64/hvm/ebs-gp3/ami-id \
+  --query Parameter.Value --output text --profile cartmates --region ap-southeast-2
+
+aws cloudformation deploy --stack-name cartmates --template-file infra/cartmates.yaml \
+  --capabilities CAPABILITY_IAM \
+  --parameter-overrides VpcId=<vpc-id> SubnetId=<subnet-id> AvailabilityZone=<az> \
+      AmiId=<ami-id> BudgetEmail=<email> CreateGitHubOidcProvider=true \
+  --profile cartmates --region ap-southeast-2
+```
+
+`<subnet-id>` is a public subnet of the default VPC and `<az>` is that subnet's AZ.
+Use `CreateGitHubOidcProvider=false` if the account already has the
+`token.actions.githubusercontent.com` provider (`aws iam list-open-id-connect-providers`).
+On later updates, keep passing the same `AmiId` unless you mean to replace the server.
+
+Read the outputs (instance id, deploy role ARN, data volume id, security group id):
+
+```sh
+aws cloudformation describe-stacks --stack-name cartmates --query 'Stacks[0].Outputs' \
+  --output table --profile cartmates --region ap-southeast-2
+```
+
+Point CI at the deploy role (GitHub repo > Settings > Secrets and variables > Actions > Variables,
+or with `gh`):
+
+```sh
+gh variable set AWS_DEPLOY_ROLE_ARN --body "$(aws cloudformation describe-stacks --stack-name cartmates \
+  --query "Stacks[0].Outputs[?OutputKey=='DeployRoleArn'].OutputValue" --output text \
+  --profile cartmates --region ap-southeast-2)"
+gh variable set AWS_REGION --body ap-southeast-2
+```
+
+Only one instance may carry the tag `Name=cartmates`: CI deploys to every instance with it.
+Retire any hand-made server (or change its tag) before the stack's server goes live.
+
+> **Warning:** changing `AmiId` replaces the server, and changing `InstanceType` stops it (and can
+> replace it). The data volume survives a replacement; the root disk does not, and with it go
+> `.env`, Docker images and the Phoenix traces. Take a backup first (`scripts/backup.sh manual`,
+> and copy `.env` somewhere safe), and follow "Rebuild the server" below rather than just
+> changing the parameter.
+
+## Rebuild the server
+
+To move to a new AMI (or recover a broken server): take a backup, then stop the bot
+(`docker compose -f compose.yml -f compose.prod.yml down`) and `umount /opt/cartmates/data`.
+Deploy the stack with `AttachDataVolume=false` to detach the data volume. Then deploy again with
+`AttachDataVolume=true` and the new `AmiId`: CloudFormation creates the new server, attaches the
+volume to it, and deletes the old one. (Doing it in one step fails, because the new server would
+try to attach the volume while the old one still holds it.) The new server's user data mounts the
+existing data without formatting it. Wait for `cartmates-ready`, place `.env` again (First-time
+setup step 2), and deploy the live tag with `scripts/deploy.sh <tag>`. The instance id changes, so
+use the new `InstanceId` output for Session Manager. If the data volume itself is lost, create a
+volume from its latest DLM snapshot in the same AZ and restore from there.

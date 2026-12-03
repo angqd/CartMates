@@ -1,0 +1,431 @@
+AWSTemplateFormatVersion: "2010-09-09"
+Description: >-
+  CartMates: one EC2 server (Ubuntu 24.04, Docker Compose) reached only through SSM, a separate
+  data EBS volume with daily DLM snapshots, a GitHub Actions deploy role (OIDC + SSM Run Command),
+  and a monthly cost budget. Runbook: docs/hosting.md.
+
+# This repo is public. Never put account ids, emails, IPs or instance ids in this file:
+# everything account-specific comes from parameters or pseudo-parameters.
+#
+# Deploy with --capabilities CAPABILITY_IAM (no IAM resource has a fixed name).
+
+Metadata:
+  AWSToolsMetrics:
+    AWSAgentToolkit: aws-cloudformation@3
+  AWS::CloudFormation::Interface:
+    ParameterGroups:
+      - Label: {default: Network}
+        Parameters: [VpcId, SubnetId, AvailabilityZone]
+      - Label: {default: Server}
+        Parameters: [AmiId, InstanceType, DataVolumeSizeGiB, AttachDataVolume]
+      - Label: {default: GitHub deploys}
+        Parameters: [GitHubRepo, GitHubEnvironment, GitHubOwnerId, GitHubRepoId, CreateGitHubOidcProvider]
+      - Label: {default: Cost}
+        Parameters: [BudgetEmail]
+
+Parameters:
+  VpcId:
+    Type: AWS::EC2::VPC::Id
+    Description: VPC for the security group (the default VPC).
+  SubnetId:
+    Type: AWS::EC2::Subnet::Id
+    Description: A public subnet of that VPC (maps public IPs, so the server can reach the internet without a NAT).
+  AvailabilityZone:
+    Type: AWS::EC2::AvailabilityZone::Name
+    Description: The AZ of SubnetId. The data volume is created here and must share the server's AZ.
+  InstanceType:
+    Type: String
+    Default: t3.small
+    Description: Changing this stops and starts the server (and may replace it). Take a backup first.
+  AmiId:
+    # Deliberately a plain image id, not AWS::SSM::Parameter::Value<...> resolving "latest".
+    # A "latest" parameter re-resolves on every stack update, so any unrelated update could
+    # silently replace the server. Look up the current Ubuntu 24.04 amd64 image with:
+    #   aws ssm get-parameter --name /aws/service/canonical/ubuntu/server/24.04/stable/current/amd64/hvm/ebs-gp3/ami-id \
+    #     --query Parameter.Value --output text --profile cartmates --region ap-southeast-2
+    Type: AWS::EC2::Image::Id
+    Description: Pinned Ubuntu 24.04 amd64 AMI id. Changing it REPLACES the server (root disk is lost; the data volume is kept).
+  DataVolumeSizeGiB:
+    Type: Number
+    Default: 5
+    MinValue: 1
+    MaxValue: 100
+    Description: Size of the data volume. EBS volumes can grow but never shrink.
+  AttachDataVolume:
+    Type: String
+    Default: "true"
+    AllowedValues: ["true", "false"]
+    Description: >-
+      Set to false (after stopping the bot and unmounting) to detach the data volume before
+      replacing the server; then deploy again with true and the new AmiId. See docs/hosting.md.
+  BudgetEmail:
+    Type: String
+    Description: Email address for budget alerts.
+    AllowedPattern: "^[^@\\s]+@[^@\\s]+\\.[^@\\s]+$"
+    ConstraintDescription: must be an email address.
+  GitHubRepo:
+    Type: String
+    Default: angqd/CartMates
+    AllowedPattern: "^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$"
+    Description: owner/repo allowed to assume the deploy role. Also the repo cloned onto the server.
+  GitHubEnvironment:
+    Type: String
+    Default: production
+    Description: GitHub Actions environment the deploy job runs in.
+  GitHubOwnerId:
+    Type: String
+    Default: "114234461"
+    AllowedPattern: "^[0-9]+$"
+    Description: Numeric GitHub id of the repo owner (public), for the immutable-id form of the OIDC sub claim.
+  GitHubRepoId:
+    Type: String
+    Default: "1451599738"
+    AllowedPattern: "^[0-9]+$"
+    Description: Numeric GitHub id of the repo (public), for the immutable-id form of the OIDC sub claim.
+  CreateGitHubOidcProvider:
+    Type: String
+    Default: "true"
+    AllowedValues: ["true", "false"]
+    Description: false if the account already has the token.actions.githubusercontent.com OIDC provider (one per account).
+
+Rules:
+  SubnetMatchesVpcAndAz:
+    Assertions:
+      - Assert: !EachMemberEquals [!ValueOfAll ["AWS::EC2::Subnet::Id", AvailabilityZone], !Ref AvailabilityZone]
+        AssertDescription: AvailabilityZone must be the AZ of SubnetId (the server and its data volume must share an AZ).
+      - Assert: !EachMemberEquals [!ValueOfAll ["AWS::EC2::Subnet::Id", VpcId], !Ref VpcId]
+        AssertDescription: SubnetId must be in VpcId.
+
+Conditions:
+  CreateOidcProvider: !Equals [!Ref CreateGitHubOidcProvider, "true"]
+  AttachData: !Equals [!Ref AttachDataVolume, "true"]
+
+Resources:
+  # ---------------------------------------------------------------- network
+  SecurityGroup:
+    Type: AWS::EC2::SecurityGroup
+    Metadata:
+      com.aws.cloudformation.Context:
+        why: The bot long-polls Telegram and is reached only through SSM, so nothing needs inbound access.
+        must: No ingress rules. Never open SSH or Phoenix (6007) to the internet.
+    Properties:
+      GroupDescription: CartMates server - no inbound, all outbound
+      VpcId: !Ref VpcId
+      # No SecurityGroupIngress. Leaving SecurityGroupEgress out keeps the default allow-all egress.
+      Tags:
+        - {Key: Project, Value: cartmates}
+
+  # ---------------------------------------------------------------- server
+  InstanceRole:
+    Type: AWS::IAM::Role
+    Properties:
+      Description: CartMates server - SSM agent only
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal: {Service: ec2.amazonaws.com}
+            Action: sts:AssumeRole
+      ManagedPolicyArns:
+        - !Sub arn:${AWS::Partition}:iam::aws:policy/AmazonSSMManagedInstanceCore
+      Tags:
+        - {Key: Project, Value: cartmates}
+
+  InstanceProfile:
+    Type: AWS::IAM::InstanceProfile
+    Properties:
+      Roles: [!Ref InstanceRole]
+
+  Instance:
+    Type: AWS::EC2::Instance
+    Metadata:
+      com.aws.cloudformation.Context:
+        why: Root disk is disposable; everything that matters lives on DataVolume or in git.
+        must: >-
+          Keep tag Name=cartmates (CI deploys target it via SSM). Only one instance may carry it.
+          Changing AmiId replaces this instance: detach the data volume first (AttachDataVolume=false).
+    Properties:
+      ImageId: !Ref AmiId
+      InstanceType: !Ref InstanceType
+      SubnetId: !Ref SubnetId
+      SecurityGroupIds: [!GetAtt SecurityGroup.GroupId]
+      IamInstanceProfile: !Ref InstanceProfile
+      CreditSpecification:
+        CPUCredits: standard   # bursts never bill extra; the instance just slows down
+      MetadataOptions:
+        HttpEndpoint: enabled
+        HttpTokens: required          # IMDSv2 only
+        HttpPutResponseHopLimit: 2    # containers sit one hop further away
+      BlockDeviceMappings:
+        - DeviceName: /dev/sda1       # Ubuntu's root device
+          Ebs:
+            VolumeType: gp3
+            VolumeSize: 20
+            Encrypted: true
+            DeleteOnTermination: true
+      PropagateTagsToVolumeOnCreation: true
+      Tags:
+        - {Key: Name, Value: cartmates}
+        - {Key: Project, Value: cartmates}
+      # Runs once, on first boot. No secrets here: user data is readable by anyone who can
+      # describe the instance, and .env is placed by hand over Session Manager.
+      # In !Sub, ${Name} is a CloudFormation reference; bash's own ${...} is written ${!...}.
+      UserData:
+        Fn::Base64: !Sub |
+          #!/bin/bash
+          set -euxo pipefail
+          export DEBIAN_FRONTEND=noninteractive
+          app=/opt/cartmates
+          data=/opt/cartmates/data
+
+          # 1 GiB swap
+          if [ ! -f /swapfile ]; then
+            fallocate -l 1G /swapfile
+            chmod 600 /swapfile
+            mkswap /swapfile
+          fi
+          swapon --show=NAME --noheadings | grep -xF /swapfile >/dev/null || swapon /swapfile
+          grep -F '/swapfile ' /etc/fstab >/dev/null || echo '/swapfile none swap sw 0 0' >> /etc/fstab
+
+          # Packages, and Docker CE + compose plugin from Docker's apt repo
+          apt-get update
+          apt-get install -y ca-certificates curl git sqlite3
+          install -m 0755 -d /etc/apt/keyrings
+          curl -fsSL https://download.docker.com/linux/ubuntu/gpg -o /etc/apt/keyrings/docker.asc
+          chmod a+r /etc/apt/keyrings/docker.asc
+          codename="$(. /etc/os-release && echo "$VERSION_CODENAME")"
+          echo "deb [arch=$(dpkg --print-architecture) signed-by=/etc/apt/keyrings/docker.asc] https://download.docker.com/linux/ubuntu $codename stable" \
+            > /etc/apt/sources.list.d/docker.list
+          apt-get update
+          apt-get install -y docker-ce docker-ce-cli containerd.io docker-buildx-plugin docker-compose-plugin
+          systemctl enable --now docker
+          usermod -aG docker ubuntu
+
+          # The repo, root-owned. Clone before mounting data/ inside it (data/ is gitignored).
+          git config --system --add safe.directory "$app"
+          if [ ! -d "$app/.git" ]; then
+            git clone https://github.com/${GitHubRepo}.git "$app"
+          fi
+
+          # Data volume: attached by a separate VolumeAttachment, maybe after boot has started.
+          # On Nitro it appears as an NVMe device named after the volume id without the dash.
+          vol="${DataVolume}"
+          dev="/dev/disk/by-id/nvme-Amazon_Elastic_Block_Store_${!vol//-/}"
+          for _ in $(seq 1 120); do
+            [ -b "$dev" ] && break
+            sleep 5
+          done
+          [ -b "$dev" ] || { echo "data volume $vol never appeared at $dev" >&2; exit 1; }
+
+          # Format ONLY a blank volume. blkid -p exits 2 when it finds no filesystem or
+          # partition table; any other failure stops here rather than risk wiping data.
+          rc=0
+          blkid -p "$dev" >/dev/null || rc=$?
+          if [ "$rc" -eq 2 ]; then
+            mkfs.ext4 -L cartmates-data "$dev"
+          elif [ "$rc" -ne 0 ]; then
+            echo "blkid failed on $dev (exit $rc); not touching it" >&2
+            exit 1
+          fi
+          uuid="$(blkid -s UUID -o value "$dev")"
+          [ -n "$uuid" ] || { echo "no UUID on $dev" >&2; exit 1; }
+          mkdir -p "$data"
+          grep -F "UUID=$uuid " /etc/fstab >/dev/null \
+            || echo "UUID=$uuid $data ext4 defaults,nofail 0 2" >> /etc/fstab
+          systemctl daemon-reload
+          mountpoint -q "$data" || mount "$data"
+          chmod 700 "$data"
+
+          # Nightly backup, root crontab (same line as scripts/backup.sh and docs/hosting.md)
+          line='15 3 * * * /opt/cartmates/scripts/backup.sh nightly >> /var/log/cartmates-backup.log 2>&1'
+          { crontab -l 2>/dev/null || true; } | { grep -vF cartmates/scripts/backup.sh || true; } > /root/crontab.new
+          echo "$line" >> /root/crontab.new
+          crontab /root/crontab.new
+          rm -f /root/crontab.new
+
+          touch /var/lib/cloud/instance/cartmates-ready
+
+  # ---------------------------------------------------------------- data
+  # WHY a separate volume: the bot's SQLite data must survive the instance being replaced.
+  # A stack update that changes AmiId, or anything else that requires replacing the instance,
+  # would otherwise destroy the root disk with the data on it. The root disk is disposable;
+  # the data isn't. That is also why AmiId is a pinned value and not a "latest" SSM parameter
+  # type, which silently changes on every stack update and would replace the server.
+  # Snapshot policies: deleting the stack or replacing this volume leaves a final snapshot.
+  DataVolume:
+    Type: AWS::EC2::Volume
+    DeletionPolicy: Snapshot
+    UpdateReplacePolicy: Snapshot
+    Metadata:
+      com.aws.cloudformation.Context:
+        why: Holds /opt/cartmates/data (SQLite). Outlives any server.
+        must: >-
+          Never replace or delete without a backup. Keep tag Backup=daily (DLM snapshots).
+          Same AZ as the instance. Size can only grow.
+    Properties:
+      AvailabilityZone: !Ref AvailabilityZone
+      Size: !Ref DataVolumeSizeGiB
+      VolumeType: gp3
+      Encrypted: true
+      Tags:
+        - {Key: Name, Value: cartmates-data}
+        - {Key: Project, Value: cartmates}
+        - {Key: Backup, Value: daily}
+
+  DataVolumeAttachment:
+    Type: AWS::EC2::VolumeAttachment
+    Condition: AttachData
+    Properties:
+      InstanceId: !Ref Instance
+      VolumeId: !Ref DataVolume
+      Device: /dev/sdf
+
+  # ---------------------------------------------------------------- snapshots
+  DlmRole:
+    Type: AWS::IAM::Role
+    Properties:
+      Description: Lets Data Lifecycle Manager snapshot CartMates volumes
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal: {Service: dlm.amazonaws.com}
+            Action: sts:AssumeRole
+      ManagedPolicyArns:
+        - !Sub arn:${AWS::Partition}:iam::aws:policy/service-role/AWSDataLifecycleManagerServiceRole
+      Tags:
+        - {Key: Project, Value: cartmates}
+
+  SnapshotPolicy:
+    Type: AWS::DLM::LifecyclePolicy
+    Properties:
+      Description: CartMates daily EBS snapshots of volumes tagged Backup daily - keep 7
+      State: ENABLED
+      ExecutionRoleArn: !GetAtt DlmRole.Arn
+      PolicyDetails:
+        PolicyType: EBS_SNAPSHOT_MANAGEMENT
+        ResourceTypes: [VOLUME]
+        TargetTags:
+          - {Key: Backup, Value: daily}
+        Schedules:
+          - Name: daily-0000-IST
+            CreateRule:
+              Interval: 24
+              IntervalUnit: HOURS
+              Times: ["18:30"]   # UTC = 00:00 IST
+            RetainRule:
+              Count: 7
+            CopyTags: true
+      Tags:
+        - {Key: Project, Value: cartmates}
+
+  # ---------------------------------------------------------------- GitHub deploys
+  GitHubOidcProvider:
+    Type: AWS::IAM::OIDCProvider
+    Condition: CreateOidcProvider
+    Properties:
+      Url: https://token.actions.githubusercontent.com
+      ClientIdList: [sts.amazonaws.com]
+      Tags:
+        - {Key: Project, Value: cartmates}
+
+  DeployRole:
+    Type: AWS::IAM::Role
+    Metadata:
+      com.aws.cloudformation.Context:
+        why: GitHub Actions (prod-* tag deploys) runs scripts/deploy.sh on the server via SSM Run Command.
+        must: >-
+          Trust only this repo's deploy environment. Run Command only, only AWS-RunShellScript,
+          only instances tagged Name=cartmates.
+    Properties:
+      Description: GitHub Actions deploys of CartMates via SSM Run Command
+      MaxSessionDuration: 3600
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal:
+              Federated: !If
+                - CreateOidcProvider
+                - !Ref GitHubOidcProvider
+                - !Sub arn:${AWS::Partition}:iam::${AWS::AccountId}:oidc-provider/token.actions.githubusercontent.com
+            Action: sts:AssumeRoleWithWebIdentity
+            Condition:
+              StringEquals:
+                "token.actions.githubusercontent.com:aud": sts.amazonaws.com
+                "token.actions.githubusercontent.com:sub":
+                  - !Sub repo:${GitHubRepo}:environment:${GitHubEnvironment}
+                  # Newer form with immutable ids, which survives the owner or repo being renamed.
+                  - !Sub
+                    - repo:${Owner}@${GitHubOwnerId}/${Repo}@${GitHubRepoId}:environment:${GitHubEnvironment}
+                    - Owner: !Select [0, !Split ["/", !Ref GitHubRepo]]
+                      Repo: !Select [1, !Split ["/", !Ref GitHubRepo]]
+      Policies:
+        - PolicyName: ssm-run-command-deploy
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Sid: RunShellScriptDocumentOnly
+                Effect: Allow
+                Action: ssm:SendCommand
+                Resource: !Sub arn:${AWS::Partition}:ssm:${AWS::Region}::document/AWS-RunShellScript
+              - Sid: OnlyTheCartmatesServer
+                Effect: Allow
+                Action: ssm:SendCommand
+                Resource: !Sub arn:${AWS::Partition}:ec2:${AWS::Region}:${AWS::AccountId}:instance/*
+                Condition:
+                  StringEquals:
+                    "ssm:resourceTag/Name": cartmates
+              - Sid: FollowCommands
+                # These actions have no resource types in the Service Authorization Reference,
+                # so they only accept "*".
+                Effect: Allow
+                Action:
+                  - ssm:ListCommands
+                  - ssm:ListCommandInvocations
+                  - ssm:GetCommandInvocation
+                  - ssm:CancelCommand
+                Resource: "*"
+      Tags:
+        - {Key: Project, Value: cartmates}
+
+  # ---------------------------------------------------------------- cost
+  MonthlyBudget:
+    Type: AWS::Budgets::Budget
+    Properties:
+      Budget:
+        BudgetName: cartmates-monthly
+        BudgetType: COST
+        TimeUnit: MONTHLY
+        BudgetLimit: {Amount: 5, Unit: USD}
+        # Default cost types include credits, so this counts real money after credits.
+      NotificationsWithSubscribers:
+        - Notification:
+            NotificationType: ACTUAL
+            ComparisonOperator: GREATER_THAN
+            Threshold: 80
+            ThresholdType: PERCENTAGE
+          Subscribers:
+            - {SubscriptionType: EMAIL, Address: !Ref BudgetEmail}
+        - Notification:
+            NotificationType: FORECASTED
+            ComparisonOperator: GREATER_THAN
+            Threshold: 100
+            ThresholdType: PERCENTAGE
+          Subscribers:
+            - {SubscriptionType: EMAIL, Address: !Ref BudgetEmail}
+      ResourceTags:
+        - {Key: Project, Value: cartmates}
+
+Outputs:
+  InstanceId:
+    Description: The server. Use it with aws ssm start-session --target.
+    Value: !Ref Instance
+  DeployRoleArn:
+    Description: Set as the GitHub variable AWS_DEPLOY_ROLE_ARN.
+    Value: !GetAtt DeployRole.Arn
+  DataVolumeId:
+    Description: The data volume (survives server replacement; snapshotted daily).
+    Value: !Ref DataVolume
+  SecurityGroupId:
+    Value: !GetAtt SecurityGroup.GroupId
