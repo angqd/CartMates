@@ -23,10 +23,13 @@ account IDs, IPs, tokens or emails. The repo is public.
 - [x] Docker + Compose on the server (cloud-init user data)
 - [x] Swiggy reachability from AWS: unauthenticated probe
 - [x] Swiggy full path from AWS: OAuth paste-back login, reads, cart write + restore
-- [ ] Repo: `compose.prod.yml`, `scripts/deploy.sh`, `scripts/backup.sh`, `docs/hosting.md`
+- [x] Repo: `compose.prod.yml`, `scripts/deploy.sh`, `scripts/backup.sh`, `docs/hosting.md`
 - [ ] Dev bot (second BotFather bot) for the Mac
 - [ ] Daily EBS snapshots (DLM, keep 7) and nightly SQLite backups copied off the server
-- [ ] CI: GitHub Actions tests on push; deploy on `prod-*` tags via OIDC + SSM
+- [x] CI: GitHub Actions tests + gitleaks on push (green); deploy workflow on `prod-*` tags via OIDC + SSM (written, not yet run)
+- [x] CloudFormation template `infra/cartmates.yaml` (lint + validate pass, NOT deployed)
+- [ ] Tear down the hand-made resources (instance, `cartmates-sg`, `cartmates-ec2-role`, budget `cartmates-monthly-5usd`) and deploy the stack (AZ ap-southeast-2b, pinned Ubuntu 24.04 AMI, CreateGitHubOidcProvider=true). Awaiting owner's go-ahead
+- [ ] GitHub: vars AWS_DEPLOY_ROLE_ARN (stack output) + AWS_REGION, `production` environment (tags `prod-*`, branch main), branch protection requiring `test` + `secrets`, secret scanning + push protection
 - [ ] Cutover from the Mac
 - [ ] Token refresh from the server (does open bug L1 happen there too?)
 - [ ] Upgrade to Paid plan before the Free plan ends
@@ -87,3 +90,16 @@ account IDs, IPs, tokens or emails. The repo is public.
   (`git status --untracked-files=no`). `data/` and `.env` are gitignored anyway.
 - SQLite `.backup` copies keep the WAL flag in the header; opening one for `integrity_check` leaves
   empty `-wal`/`-shm` files, which the backup script removes. A restore uses the copy as is.
+
+### 2026-12-04: pipeline, CI and infra as code
+
+- First CI run failed on Linux only: an idle-lane test moved its fake clock before the handler's
+  `finally` stamped `last_event`. Reproduced in a `python:3.14` container, fixed with `House.idle()`.
+  Lesson: "reply was sent" is not "handler finished".
+- Pushing `.github/workflows/*` needs a token with the `workflow` scope.
+- Unauthenticated GitHub API = 60 requests/hour; a 10 s poll loop burns it. Job logs need auth even on
+  a public repo. Use `gh` (authenticated) for CI logs and `gh run watch`.
+- The stack keeps SQLite on its own EBS volume (Snapshot on delete/replace) so replacing the server
+  never loses data; the AMI is pinned so stack updates never replace the server by surprise.
+- Next: owner approves teardown + stack deploy, then GitHub settings, `.env` on the server, first
+  `prod-*` tag, cutover.
