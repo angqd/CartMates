@@ -1,0 +1,186 @@
+# Hosting runbook
+
+The bot runs on one EC2 server (Ubuntu 24.04, `ap-southeast-2`) with Docker Compose.
+There is no SSH. You reach the server with AWS Session Manager (SSM).
+Background and decisions are in `docs/CLOUD.md`.
+
+Placeholders: `<instance-id>` is the EC2 instance id. This repo is public, so never write real
+ids, IPs or account numbers in it.
+
+## Layout on the server
+
+| Path | What |
+|---|---|
+| `/opt/cartmates` | This repo, checked out at a release tag (detached) |
+| `/opt/cartmates/.env` | Secrets. Placed by hand, `chmod 600`. Never in git |
+| `/opt/cartmates/data` | Bot data: `registry.db` and `households/<id>.db` (SQLite, WAL mode) |
+| `/opt/cartmates/data/backups` | Backup sets: `nightly-*`, `predeploy-*`. Also old manual ones (`v1-*`, `pre-m9-*`, `.env.pre-m8`); leave those alone |
+| `/opt/cartmates/DEPLOYED` | Which tag is live, its commit, when, and the previous tag |
+
+Production always uses both compose files. Phoenix then listens only on the server itself:
+
+```sh
+docker compose -f compose.yml -f compose.prod.yml <command>
+```
+
+## Get a shell
+
+```sh
+aws ssm start-session --target <instance-id> --profile cartmates --region ap-southeast-2
+sudo -i
+cd /opt/cartmates
+```
+
+Commands below assume this root shell in `/opt/cartmates`.
+
+## First-time setup
+
+1. Clone the repo:
+   ```sh
+   git clone https://github.com/angqd/CartMates.git /opt/cartmates
+   cd /opt/cartmates
+   mkdir -m 700 data
+   ```
+2. Place `.env` (use `.env.example` as the list of keys). Do it in a Session Manager shell, not
+   with `aws ssm send-command`: send-command keeps the command text in its history.
+   ```sh
+   install -m 600 /dev/null .env
+   nano .env        # paste the values, save
+   ```
+   Leave `DATA_DIR` out. The image sets it to `/data`.
+3. If moving from another machine: stop the bot there first (`docker compose stop`). Then copy
+   its `data/registry.db` and `data/households/` (with any `-wal`/`-shm` files) into `data/`.
+   Never run the production bot token in two places at once.
+4. Install the nightly backup (03:15 UTC):
+   ```sh
+   ( crontab -l 2>/dev/null | grep -v cartmates/scripts/backup.sh
+     echo '15 3 * * * /opt/cartmates/scripts/backup.sh nightly >> /var/log/cartmates-backup.log 2>&1'
+   ) | crontab -
+   crontab -l
+   ```
+5. Deploy a tag (next section).
+
+## Deploy
+
+Releases are git tags named `prod-YYYY-MM-DD`. A second release on the same day is
+`prod-YYYY-MM-DD.2`. The server never runs a branch.
+
+Normal way: tag a commit on your Mac and push the tag. CI runs the deploy over SSM.
+
+```sh
+git tag prod-2026-12-05 <commit>
+git push origin prod-2026-12-05
+```
+
+Manual way (CI is down, or first deploy), in the root shell:
+
+```sh
+/opt/cartmates/scripts/deploy.sh prod-2026-12-05
+```
+
+What `deploy.sh` does:
+1. Refuses if the tag name is wrong, `.env` is missing, or tracked files were edited on the server.
+2. Takes a `predeploy` backup (skipped on the very first deploy, when there is no data yet).
+3. Fetches tags and checks out the tag. Refuses if the tag has no `compose.prod.yml`.
+4. Writes `DEPLOYED` and prints the previous tag.
+5. Rebuilds and starts: `up -d --build --remove-orphans`.
+6. Waits up to 90 s for `cartmates ready` in the log, then prints the last 40 log lines.
+   Fails if the bot never got ready or keeps restarting.
+7. Prunes old Docker images so the disk doesn't fill.
+
+A deploy runs the `deploy.sh` that was checked out *before* it. Changes to `deploy.sh` take
+effect from the next deploy.
+
+After a deploy, check in the group: `/status`, add an item, `/list`.
+
+## Logs
+
+```sh
+docker compose -f compose.yml -f compose.prod.yml logs --tail 100 cartmates
+docker compose -f compose.yml -f compose.prod.yml logs -f cartmates     # follow; Ctrl-C to stop
+cat DEPLOYED
+tail -n 20 /var/log/cartmates-backup.log
+```
+
+Docker keeps at most 3 x 10 MB of logs per container. Don't set `httpx` to DEBUG: Telegram
+URLs contain the bot token.
+
+## Phoenix (traces)
+
+Phoenix records prompts and tool results, so it is not public. Open it through SSM port
+forwarding from your Mac:
+
+```sh
+aws ssm start-session --target <instance-id> \
+  --document-name AWS-StartPortForwardingSession \
+  --parameters '{"portNumber":["6007"],"localPortNumber":["6007"]}' \
+  --profile cartmates --region ap-southeast-2
+```
+
+Leave it running and open http://localhost:6007.
+
+## Add a household
+
+The bot's "not set up" reply in a new group shows the chat id (a negative number). Then:
+
+```sh
+docker compose -f compose.yml -f compose.prod.yml exec cartmates \
+  python -m cartmates.admin add-household <chat_id>
+```
+
+It is safe to run while the bot is running.
+
+## Backups
+
+- `scripts/backup.sh [label]` copies `registry.db` and every `households/*.db` into
+  `data/backups/<label>-<UTC time>/`. It uses SQLite's online backup, so the bot can keep running.
+- Every copy must pass `PRAGMA integrity_check`, or the script fails and keeps nothing.
+- It keeps the newest 7 sets per label (`nightly`, `predeploy`) and deletes older ones of that label.
+- Take one by hand any time: `scripts/backup.sh manual`.
+- These backups are on the same disk as the data. They don't survive losing the server.
+
+## Rollback
+
+Pick the smallest step that fixes it.
+
+### 1. Code only: redeploy the previous tag
+
+`DEPLOYED` and the deploy output show the previous tag.
+
+```sh
+cat DEPLOYED
+/opt/cartmates/scripts/deploy.sh <previous-tag>
+```
+
+This changes code only. The data stays as the bad release left it. That is safe when the bad
+release's migrations only added things (new tables or columns). If it changed or dropped
+something the old code needs, you also need step 2.
+
+### 2. Data damaged: restore one backup set
+
+Only if the data itself is wrong. You lose every write made since that backup.
+
+1. Stop the bot:
+   ```sh
+   docker compose -f compose.yml -f compose.prod.yml stop cartmates
+   ```
+2. Pick ONE set and restore ALL files from it: the registry and every household. Never mix
+   files from different sets; the registry and households must match.
+   ```sh
+   ls data/backups/
+   set=data/backups/predeploy-20261205T031500Z      # the set you chose
+   aside="data/damaged-$(date -u +%Y%m%dT%H%M%SZ)"
+   mkdir -m 700 "$aside"
+   mv data/registry.db* data/households "$aside"/     # keep the damaged files, and their -wal/-shm
+   cp -a "$set/registry.db" data/
+   cp -a "$set/households" data/
+   rm -f data/registry.db-wal data/registry.db-shm data/households/*.db-wal data/households/*.db-shm
+   chmod 700 data/households; chmod 600 data/registry.db data/households/*.db
+   ```
+   A household added after that backup is not in it. Add it again afterwards.
+3. If the code must go back too, deploy the old tag now (step 1). Otherwise start the bot:
+   ```sh
+   docker compose -f compose.yml -f compose.prod.yml start cartmates
+   docker compose -f compose.yml -f compose.prod.yml logs --tail 40 cartmates
+   ```
+4. Check `/status` and `/list` in the group. Delete `data/damaged-*` once you are sure.

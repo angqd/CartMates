@@ -69,3 +69,21 @@ account IDs, IPs, tokens or emails. The repo is public.
 - Working-tree scan only flagged the gitignored `.env` and `data/backups/.env.pre-m8`, which were
   never committed. Expected: that's where secrets are meant to live.
 - Next: gitleaks pre-commit hook + CI step, and GitHub secret scanning / push protection.
+
+### 2026-12-04: deploy pieces (`compose.prod.yml`, `scripts/`, `docs/hosting.md`)
+
+- `ports: !override` works on Compose v5; `docker compose -f compose.yml -f compose.prod.yml config`
+  shows Phoenix with only `127.0.0.1:6007->6006`. `config` needs a `.env` to exist (an empty one is
+  enough), so check it in a temp copy, never next to the real one.
+- `deploy.sh` checks out another commit, which can rewrite the script while bash is still reading
+  it. The body is one `main()` function called from the last line, so bash has read all of it
+  before the checkout. A deploy therefore runs the previous release's `deploy.sh`.
+- The commit the handoff names for the first deploy (b8a9fe8, before M9) has no `compose.prod.yml`
+  or `scripts/`. Deploying it as-is would start Phoenix on a public port, so `deploy.sh` refuses any
+  tag without `compose.prod.yml`. The first `prod-*` tag must be a commit that has these files.
+- `grep -q` in a pipe under `set -o pipefail` can report "not found" when the text is there: grep
+  exits early, the writer gets SIGPIPE, and the pipe fails. The ready check uses `grep >/dev/null`.
+- `DEPLOYED` sits untracked in the repo, so the "no local edits" check ignores untracked files
+  (`git status --untracked-files=no`). `data/` and `.env` are gitignored anyway.
+- SQLite `.backup` copies keep the WAL flag in the header; opening one for `integrity_check` leaves
+  empty `-wal`/`-shm` files, which the backup script removes. A restore uses the copy as is.

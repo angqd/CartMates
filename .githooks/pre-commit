@@ -1,0 +1,18 @@
+#!/usr/bin/env bash
+# Block commits that stage secrets. Enable once per clone:
+#   git config core.hooksPath .githooks
+set -u
+
+if ! command -v gitleaks >/dev/null 2>&1; then
+  echo "pre-commit: gitleaks is not installed, so staged changes were NOT scanned for secrets." >&2
+  echo "pre-commit: install it with 'brew install gitleaks'." >&2
+  exit 0
+fi
+
+if ! gitleaks git --pre-commit --staged --redact --verbose --no-banner; then
+  echo >&2
+  echo "pre-commit: gitleaks found possible secrets in the staged changes (shown redacted above)." >&2
+  echo "pre-commit: unstage them, move secrets to .env, and commit again." >&2
+  echo "pre-commit: for a confirmed false positive, add the fingerprint to .gitleaksignore." >&2
+  exit 1
+fi

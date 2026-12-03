@@ -1,0 +1,21 @@
+# Production override, used only on the server:
+#   docker compose -f compose.yml -f compose.prod.yml up -d --build
+# - Phoenix records prompts and tool results, so it listens on the server's loopback only.
+#   Open it through SSM port forwarding (docs/hosting.md). `!override` replaces the base
+#   ports list; without it Compose would add to it and keep the public 6007 binding.
+# - Docker log rotation so logs can't fill the disk.
+x-logging: &logging
+  driver: json-file
+  options:
+    max-size: "10m"
+    max-file: "3"
+
+services:
+  cartmates:
+    restart: unless-stopped
+    logging: *logging
+  phoenix:
+    ports: !override
+      - "127.0.0.1:6007:6006"
+    restart: unless-stopped
+    logging: *logging

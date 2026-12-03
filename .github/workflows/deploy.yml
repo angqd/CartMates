@@ -1,0 +1,146 @@
+name: Deploy
+
+on:
+  push:
+    tags: ["prod-*"]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Existing prod-* tag to deploy (use an older tag to roll back)
+        type: string
+        required: true
+
+permissions:
+  contents: read
+
+jobs:
+  validate:
+    name: validate tag
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      tag: ${{ steps.tag.outputs.tag }}
+    steps:
+      - id: tag
+        env:
+          INPUT_TAG: ${{ inputs.tag }}
+          REF_NAME: ${{ github.ref_name }}
+          EVENT: ${{ github.event_name }}
+        run: |
+          set -euo pipefail
+          if [ "$EVENT" = "workflow_dispatch" ]; then tag="$INPUT_TAG"; else tag="$REF_NAME"; fi
+          if ! [[ "$tag" =~ ^prod-[0-9]{4}-[0-9]{2}-[0-9]{2}(\.[0-9]+)?$ ]]; then
+            echo "::error::Invalid tag name. Expected prod-YYYY-MM-DD or prod-YYYY-MM-DD.N"
+            exit 1
+          fi
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+
+  ci:
+    name: ci
+    needs: validate
+    uses: ./.github/workflows/ci.yml
+    with:
+      ref: refs/tags/${{ needs.validate.outputs.tag }}
+
+  deploy:
+    name: deploy
+    needs: [validate, ci]
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    environment: production
+    concurrency:
+      group: deploy-production
+      cancel-in-progress: false
+    permissions:
+      id-token: write
+      contents: read
+    env:
+      TAG: ${{ needs.validate.outputs.tag }}
+    steps:
+      - name: Re-check tag name
+        run: |
+          [[ "$TAG" =~ ^prod-[0-9]{4}-[0-9]{2}-[0-9]{2}(\.[0-9]+)?$ ]] || { echo "::error::Invalid tag"; exit 1; }
+
+      - uses: aws-actions/configure-aws-credentials@dc15517bef6b1d2dbba9c6871a971c61ecfbc08e # v6.3.2
+        with:
+          role-to-assume: ${{ vars.AWS_DEPLOY_ROLE_ARN }}
+          aws-region: ${{ vars.AWS_REGION }}
+          role-session-name: cartmates-deploy-${{ github.run_id }}
+
+      - name: Send deploy command via SSM
+        id: send
+        run: |
+          set -euo pipefail
+          # TAG is validated above, so it is safe to embed. Runs the TARGET tag's deploy.sh.
+          remote="cd /opt/cartmates && git fetch --tags --force && git show refs/tags/${TAG}:scripts/deploy.sh > /tmp/deploy.sh && bash /tmp/deploy.sh ${TAG}"
+          params=$(jq -cn --arg c "$remote" '{commands: [$c], executionTimeout: ["900"]}')
+          command_id=$(aws ssm send-command \
+            --document-name AWS-RunShellScript \
+            --targets Key=tag:Name,Values=cartmates \
+            --parameters "$params" \
+            --timeout-seconds 600 \
+            --max-concurrency 1 \
+            --max-errors 0 \
+            --comment "CartMates deploy ${TAG} (run ${GITHUB_RUN_ID})" \
+            --query Command.CommandId --output text)
+          echo "command_id=$command_id" >> "$GITHUB_OUTPUT"
+          echo "SSM command: $command_id"
+
+      - name: Wait for SSM command
+        env:
+          COMMAND_ID: ${{ steps.send.outputs.command_id }}
+        run: |
+          set -euo pipefail
+          deadline=$(( $(date +%s) + 1200 ))
+          while :; do
+            status=$(aws ssm list-commands --command-id "$COMMAND_ID" \
+              --query 'Commands[0].Status' --output text)
+            case "$status" in
+              Pending|InProgress|Cancelling) ;;
+              *) break ;;
+            esac
+            if [ "$(date +%s)" -ge "$deadline" ]; then
+              echo "::error::Timed out waiting for SSM command (last status: $status)"
+              aws ssm cancel-command --command-id "$COMMAND_ID" || true
+              exit 1
+            fi
+            sleep 10
+          done
+          echo "Command status: $status"
+
+          instances=$(aws ssm list-command-invocations --command-id "$COMMAND_ID" \
+            --query 'CommandInvocations[].InstanceId' --output text)
+          ok=true
+          count=0
+          for id in $instances; do
+            count=$((count + 1))
+            inv_status=$(aws ssm get-command-invocation --command-id "$COMMAND_ID" --instance-id "$id" \
+              --query Status --output text)
+            echo "::group::Instance $id: $inv_status"
+            echo "--- stdout ---"
+            aws ssm get-command-invocation --command-id "$COMMAND_ID" --instance-id "$id" \
+              --query StandardOutputContent --output text
+            echo "--- stderr ---"
+            aws ssm get-command-invocation --command-id "$COMMAND_ID" --instance-id "$id" \
+              --query StandardErrorContent --output text
+            echo "::endgroup::"
+            [ "$inv_status" = "Success" ] || ok=false
+          done
+
+          result="$status"
+          if [ "$count" -eq 0 ]; then
+            echo "::error::No instances matched tag:Name=cartmates"
+            ok=false
+            result="no instances matched"
+          fi
+          {
+            echo "### Deploy ${TAG}"
+            echo ""
+            echo "| | |"
+            echo "|---|---|"
+            echo "| Tag | \`${TAG}\` |"
+            echo "| SSM command | \`${COMMAND_ID}\` |"
+            echo "| Instances | ${count} |"
+            echo "| Status | ${result} |"
+          } >> "$GITHUB_STEP_SUMMARY"
+          [ "$ok" = true ] && [ "$status" = "Success" ] || { echo "::error::Deploy failed"; exit 1; }
