@@ -185,7 +185,7 @@ def test_help_lists_exactly_the_menu_commands(conn):
     out = run_updates(conn, [make_update("/help", entities=cmd("/help"))])
     lines = out.sent[0].text.splitlines()
     listed = [l.split(" - ")[0] for l in lines if l.startswith("/")]
-    assert listed == ["/help", "/list", "/order", "/address", "/status", "/login"]
+    assert listed == ["/help", "/list", "/order", "/address", "/status", "/login", "/logout"]
     assert "Also: /track, /history, /resolve" in lines
     assert not re.search(r"/(add|remove|search)\b", out.sent[0].text)
 

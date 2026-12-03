@@ -1,4 +1,4 @@
-"""Open questions to a member: variant and scope questions. Login pendings are the auth flow's."""
+"""Open questions with buttons: variant, scope and logout questions. Login pendings are the auth flow's."""
 import json
 import sqlite3
 from datetime import datetime, timedelta, timezone
@@ -7,24 +7,29 @@ from cartmates.domain.queue import name_of, now_iso, rupees
 from cartmates.swiggy.names import button_labels, option_lines
 
 VARIANT_TTL = timedelta(minutes=30)
+LOGOUT_TTL = timedelta(minutes=10)
 PAGE_SIZE = 4
 
 
-def _create(conn: sqlite3.Connection, kind: str, user_id: int, payload: dict) -> int:
+def _create(conn: sqlite3.Connection, kind: str, user_id: int, payload: dict, ttl: timedelta = VARIANT_TTL) -> int:
     """A person may have several open variant questions; each button names its own id."""
     if kind == "scope":
         # A scope tap re-quotes the live queue, so only the newest scope question is worth keeping.
         conn.execute("DELETE FROM pending WHERE kind='scope' AND user_id=?", (user_id,))
+    if kind == "logout":  # any member may answer, so one logout question per household
+        conn.execute("DELETE FROM pending WHERE kind='logout'")
     # SQLite reuses the ids of deleted rows, and an old message's button must never hit a newer
-    # question. So ids come from a counter in kv that only goes up.
-    conn.execute("INSERT INTO kv (key, value) VALUES ('pending_seq', '1') "
-                 "ON CONFLICT(key) DO UPDATE SET value = CAST(value AS INTEGER) + 1")
+    # question. So ids come from a counter in kv that only goes up. It also stays above any login row,
+    # whose id SQLite picks.
+    conn.execute("INSERT INTO kv (key, value) VALUES ('pending_seq', (SELECT COALESCE(MAX(id), 0) + 1 FROM pending)) "
+                 "ON CONFLICT(key) DO UPDATE SET value = "
+                 "MAX(CAST(value AS INTEGER) + 1, (SELECT COALESCE(MAX(id), 0) + 1 FROM pending))")
     pending_id = int(conn.execute("SELECT value FROM kv WHERE key='pending_seq'").fetchone()[0])
     conn.execute(
         "INSERT INTO pending (id, user_id, kind, payload_json, created_at, expires_at) "
         "VALUES (?, ?, ?, ?, ?, ?)",
         (pending_id, user_id, kind, json.dumps(payload), now_iso(),
-         (datetime.now(timezone.utc) + VARIANT_TTL).isoformat()))
+         (datetime.now(timezone.utc) + ttl).isoformat()))
     return pending_id
 
 
@@ -58,6 +63,15 @@ def create_scope(conn: sqlite3.Connection, user_id: int, payload: dict) -> int:
     return _create(conn, "scope", user_id, payload)
 
 
+def create_logout(conn: sqlite3.Connection, user_id: int) -> int:
+    return _create(conn, "logout", user_id, {}, LOGOUT_TTL)
+
+
+def logout_buttons(pending_id: int) -> list[list[tuple[str, str]]]:
+    """Callbacks: l:<id>:c (confirm), l:<id>:x (cancel)."""
+    return [[("Confirm", f"l:{pending_id}:c"), ("Cancel", f"l:{pending_id}:x")]]
+
+
 def _get(conn: sqlite3.Connection, kind: str, pending_id: int) -> dict | None:
     row = conn.execute("SELECT * FROM pending WHERE id=? AND kind=?", (pending_id, kind)).fetchone()
     if not row:
@@ -76,6 +90,10 @@ def get_variant(conn: sqlite3.Connection, pending_id: int) -> dict | None:
 
 def get_scope(conn: sqlite3.Connection, pending_id: int) -> dict | None:
     return _get(conn, "scope", pending_id)
+
+
+def get_logout(conn: sqlite3.Connection, pending_id: int) -> dict | None:
+    return _get(conn, "logout", pending_id)
 
 
 def for_user(conn: sqlite3.Connection, user_id: int) -> list[dict]:
@@ -113,8 +131,8 @@ def _expire(conn: sqlite3.Connection, row: sqlite3.Row) -> bool:
 
 
 def delete_expired(conn: sqlite3.Connection) -> int:
-    """Delete variant and scope questions past expires_at (login pendings are the auth flow's)."""
+    """Delete variant, scope and logout questions past expires_at (login pendings are the auth flow's)."""
     now = datetime.now(timezone.utc)
-    stale = [r for r in conn.execute("SELECT * FROM pending WHERE kind IN ('variant', 'scope')")
+    stale = [r for r in conn.execute("SELECT * FROM pending WHERE kind IN ('variant', 'scope', 'logout')")
              if datetime.fromisoformat(r["expires_at"]) <= now]
     return sum(_expire(conn, r) for r in stale)

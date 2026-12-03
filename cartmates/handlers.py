@@ -39,6 +39,7 @@ COMMANDS = [
     ("track", "[id] live delivery status", False),
     ("history", "[id] past orders", False),
     ("login", "log in to Swiggy", True),
+    ("logout", "log this group out of Swiggy", True),
     ("resolve", "<id> placed|failed, clear an unknown order", False),
 ]
 HIDDEN_LINE = "Also: /track, /history, /resolve"
@@ -54,6 +55,8 @@ def menu_commands() -> list[tuple[str, str]]:
     return [(name, desc.split("> ")[-1]) for name, desc, shown in COMMANDS if shown]
 
 LOGIN_TTL = timedelta(minutes=10)
+LOGOUT_BUSY = "An order is being placed. Try /logout after it finishes."
+NOT_LOGGED_IN = "Not logged in to Swiggy."
 PARKED_REPLY = "I need a Swiggy login first; I'll finish your request after."
 UNAVAILABLE = orders.UNAVAILABLE
 NETWORK_NOTHING_CHANGED = "Something went wrong (connection problem?), nothing was changed. Try again."
@@ -203,6 +206,8 @@ class Handlers:
                 return await self._status()
             case "login":
                 return await self._login(event)
+            case "logout":
+                return await self._logout(event)
             case "add" | "remove" | "search":
                 return REMOVED[event.command]
             case "order":
@@ -269,6 +274,8 @@ class Handlers:
                     await self._on_scope_tap(tap)
                 elif kind == "a":
                     await self._on_address_tap(tap)
+                elif kind == "l":
+                    await self._on_logout_tap(tap)
                 else:
                     await self._on_variant_tap(tap)
                     await self._nudge(before, tap.chat_id, tap.user_id)
@@ -647,7 +654,7 @@ class Handlers:
     async def _finish_login(self, event: Message, login: dict) -> None:
         p = login["payload"]
         try:
-            await self.auth.finish_login(event.text, p["state"], p["verifier"])
+            await self.auth.finish_login(event.text, p["state"], p["verifier"], by=event.display_name)
         except LoginError as e:
             await self.outbox.send(event.chat_id, str(e), reply_to=event.message_id)
             return
@@ -669,3 +676,62 @@ class Handlers:
         for parked in p["parked"]:
             self._replaying.add(parked["message_id"])
             await self.resubmit(Message(**parked))
+
+    # ---- logout ----
+
+    def _order_busy(self) -> bool:
+        """An order between claimed and checking_out, or unknown: its outcome still needs the Swiggy login."""
+        states = (*orders.IN_FLIGHT, "unknown")
+        marks = ",".join("?" * len(states))
+        return self.conn.execute(f"SELECT 1 FROM orders WHERE status IN ({marks}) LIMIT 1", states).fetchone() is not None
+
+    async def _logout(self, event: Message) -> str | None:
+        if not self.auth:
+            return "Swiggy isn't set up."
+        if self._order_busy():
+            return LOGOUT_BUSY
+        if not self.auth.logged_in():
+            return NOT_LOGGED_IN
+        by = self.auth.logged_in_by()
+        with db.transaction(self.conn):
+            pending_id = pending.create_logout(self.conn, event.user_id)
+        who = f"currently {by}'s login" if by else "currently logged in"
+        try:
+            await self.outbox.send(event.chat_id, f"Log this group out of Swiggy? ({who})", reply_to=event.message_id,
+                                   buttons=pending.logout_buttons(pending_id))
+        except Exception:  # the buttons never posted, so the row could never be tapped
+            pending.delete(self.conn, pending_id)
+            raise
+        return None
+
+    async def _on_logout_tap(self, tap: CallbackTap) -> None:
+        """Any member may answer. Confirm forgets the tokens (the client_id stays) and any pending login."""
+        try:
+            _, pending_id, choice = tap.data.split(":")
+            assert choice in ("c", "x")
+            question = pending.get_logout(self.conn, int(pending_id))
+        except (ValueError, AssertionError):
+            question = None
+        if not question or not self.auth:
+            await self.outbox.answer_tap(tap.tap_id, "This choice expired")
+            return
+        if choice == "x":
+            pending.delete(self.conn, question["id"])
+            await self.outbox.edit(tap.chat_id, tap.message_id, "Still logged in.")
+            await self.outbox.answer_tap(tap.tap_id)
+            return
+        if self._order_busy():  # the question stays, so it can be confirmed once the order settles
+            await self.outbox.answer_tap(tap.tap_id, LOGOUT_BUSY, alert=True)
+            return
+        with db.transaction(self.conn):
+            pending.delete(self.conn, question["id"])
+            was_logged_in = self.auth.logged_in()
+            self.auth.log_out()
+            self.conn.execute("DELETE FROM pending WHERE kind='login'")
+        await self.outbox.answer_tap(tap.tap_id)
+        if not was_logged_in:
+            await self.outbox.edit(tap.chat_id, tap.message_id, NOT_LOGGED_IN)
+            return
+        log.info("swiggy logged out by %s", tap.user_id)
+        await self.outbox.edit(tap.chat_id, tap.message_id,
+                               f"Logged out of Swiggy by {tap.display_name}. Send /login to log in again.")

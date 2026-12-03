@@ -19,7 +19,7 @@ def snapshot(conn):
 # ---- menu and removed commands ----
 
 def test_menu_has_exactly_these_commands_in_order():
-    assert [name for name, _ in menu_commands()] == ["help", "list", "order", "address", "status", "login"]
+    assert [name for name, _ in menu_commands()] == ["help", "list", "order", "address", "status", "login", "logout"]
     assert all(desc and not desc.startswith(("[", "<")) for _, desc in menu_commands())
 
 

@@ -97,10 +97,18 @@ class SwiggyAuth:
         self._set_state(state)
         return state
 
+    def logged_in_by(self) -> str | None:
+        """The name of whoever completed the current login, or None (logged out, or saved before names were kept)."""
+        return self._load().get("logged_in_by") if self.logged_in() else None
+
     def _log_out(self) -> None:
         data = self._load()
         self._save({"client_id": data["client_id"]} if "client_id" in data else {})
         self._set_state("logged_out")
+
+    def log_out(self) -> None:
+        """Forget the household's Swiggy tokens (the client_id stays). Local only; Swiggy has no revoke."""
+        self._log_out()
 
     async def _post(self, url: str, **kwargs) -> httpx.Response:
         try:
@@ -147,7 +155,7 @@ class SwiggyAuth:
         })
         return f"{AUTH_BASE}/authorize?{query}", state, verifier
 
-    async def finish_login(self, pasted: str, state: str, verifier: str) -> None:
+    async def finish_login(self, pasted: str, state: str, verifier: str, by: str | None = None) -> None:
         code = self._parse_paste(pasted, state)
         client_id = await self.register_client()
         resp = await self._post(f"{AUTH_BASE}/token", data={
@@ -165,7 +173,7 @@ class SwiggyAuth:
                              "open the login link again and reply faster.")
         if resp.status_code != 200:
             raise LoginError(f"Swiggy login failed (HTTP {resp.status_code}). Try again.")
-        self._store_tokens(resp.json(), {"client_id": client_id})
+        self._store_tokens(resp.json(), {"client_id": client_id, "logged_in_by": by})
         log.info("swiggy login completed")
 
     @staticmethod
@@ -191,6 +199,9 @@ class SwiggyAuth:
             "refresh_token": body.get("refresh_token") or old.get("refresh_token"),
             "expires_at": self._clock() + int(body.get("expires_in", 3600)),
         }
+        by = base.get("logged_in_by") or old.get("logged_in_by")  # a refresh keeps the name
+        if by:
+            data["logged_in_by"] = by
         self._save(data)
         self._set_state("logged_in")
 
