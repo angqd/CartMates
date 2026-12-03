@@ -62,3 +62,10 @@ account IDs, IPs, tokens or emails. The repo is public.
   on its own (single use, ~2 minutes).
 - SSM `send-command` keeps command text in its history. Fine for a spent one-time code; never
   pass long-lived secrets that way. Put them in files over a Session Manager shell instead.
+
+### 2026-12-03: secret scan before going public-facing
+
+- gitleaks 8.30.1 over the full history (20 commits, all refs): 0 findings. Nothing to rotate.
+- Working-tree scan only flagged the gitignored `.env` and `data/backups/.env.pre-m8`, which were
+  never committed. Expected: that's where secrets are meant to live.
+- Next: gitleaks pre-commit hook + CI step, and GitHub secret scanning / push protection.
