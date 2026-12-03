@@ -139,6 +139,12 @@ class House:
                 raise AssertionError(f"timed out waiting for {what}; sent so far: {self.replies()}")
             await asyncio.sleep(0.005)
 
+    async def idle(self, hid: int) -> None:
+        """Wait until the household's lane has finished every event. A reply is sent before the handler's
+        bookkeeping runs, so a test that moves the fake clock right after a reply races that bookkeeping."""
+        await self.until(lambda: hid in self.router.running and self.router._running[hid].in_flight == 0,
+                         f"household {hid}'s lane to finish its events")
+
     async def added(self, chat_id: int, *texts: str) -> None:
         await self.until(lambda: all(f"Added {t}" in self.replies(chat_id) for t in texts),
                          f"replies {texts} in chat {chat_id}")
@@ -240,6 +246,7 @@ def test_an_idle_lane_stops_closes_its_connection_and_restarts_with_its_data(hou
     async def go():
         await house.say(CHAT_A, "before")
         await house.added(CHAT_A, "before")
+        await house.idle(house.a)  # else the handler's last_event can land after the clock moves (failed on Linux CI)
         first = house.router.handlers_for(house.a).conn
         house.now[0] += house.router.idle_s - 1
         await house.router.stop_idle()
