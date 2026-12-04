@@ -12,9 +12,9 @@ account IDs, IPs, tokens or emails. The repo is public.
 | Region | `ap-southeast-2` (Sydney) | New-experience projects are locked to one Region by contact address. Mumbai is blocked by a managed SCP. A standard AWS account can pick `ap-south-1` later |
 | Server | EC2 `t3.small`, Ubuntu 24.04, 20 GB gp3 encrypted, 1 GB swap | Free-tier eligible on the Free plan. CPU credits set to `standard` so bursts never bill extra |
 | Access | SSM Session Manager | No inbound ports, no SSH keys, works for CI deploys too |
-| Firewall | Security group `cartmates-sg`: no inbound, all outbound | The bot long-polls Telegram; nothing needs to reach it |
-| IAM | `cartmates-ec2-role`: `AmazonSSMManagedInstanceCore` only | Least privilege |
-| Cost guard | Budget `cartmates-monthly-5usd`, email at 80% actual / 100% forecast | Counts spend after credits, so it only fires on real money |
+| Firewall | Stack security group: no inbound, all outbound | The bot long-polls Telegram; nothing needs to reach it |
+| IAM | Stack instance role: `AmazonSSMManagedInstanceCore` only; GitHub deploy role limited to SSM commands on the `cartmates` server | Least privilege |
+| Cost guard | Budget `cartmates-monthly` ($5), email at 80% actual / 100% forecast | Counts spend after credits, so it only fires on real money |
 
 ## Status
 
@@ -25,10 +25,11 @@ account IDs, IPs, tokens or emails. The repo is public.
 - [x] Swiggy full path from AWS: OAuth paste-back login, reads, cart write + restore
 - [x] Repo: `compose.prod.yml`, `scripts/deploy.sh`, `scripts/backup.sh`, `docs/hosting.md`
 - [ ] Dev bot (second BotFather bot) for the Mac
-- [ ] Daily EBS snapshots (DLM, keep 7) and nightly SQLite backups copied off the server
+- [x] Daily EBS snapshots of the data volume (DLM, keep 7) and nightly SQLite backups (cron) on the server
+- [ ] Copy backups off the server (optional; snapshots already live outside the instance)
 - [x] CI: GitHub Actions tests + gitleaks on push (green); deploy workflow on `prod-*` tags via OIDC + SSM (written, not yet run)
 - [x] CloudFormation template `infra/cartmates.yaml` (lint + validate pass, NOT deployed)
-- [ ] Tear down the hand-made resources (instance, `cartmates-sg`, `cartmates-ec2-role`, budget `cartmates-monthly-5usd`) and deploy the stack (AZ ap-southeast-2b, pinned Ubuntu 24.04 AMI, CreateGitHubOidcProvider=true). Awaiting owner's go-ahead
+- [x] Tore down the hand-made resources and deployed the `cartmates` stack (2026-12-04): server online in SSM, Docker + Compose, data volume mounted at `/opt/cartmates/data`, swap, nightly backup cron, DLM snapshots, budget, OIDC deploy role
 - [ ] GitHub: vars AWS_DEPLOY_ROLE_ARN (stack output) + AWS_REGION, `production` environment (tags `prod-*`, branch main), branch protection requiring `test` + `secrets`, secret scanning + push protection
 - [ ] Cutover from the Mac
 - [ ] Token refresh from the server (does open bug L1 happen there too?)
@@ -103,3 +104,12 @@ account IDs, IPs, tokens or emails. The repo is public.
   never loses data; the AMI is pinned so stack updates never replace the server by surprise.
 - Next: owner approves teardown + stack deploy, then GitHub settings, `.env` on the server, first
   `prod-*` tag, cutover.
+
+### 2026-12-04: stack deployed
+
+- Hand-made resources were deleted in dependency order: instance (wait for `terminated`), role out of
+  the instance profile, profile, policy detach, role, security group, budget.
+- `aws cloudformation deploy` created all 12 resources first time. The server was Online in SSM
+  within a couple of minutes; cloud-init finished cleanly.
+- The data volume got a UUID-based `fstab` line with `nofail`, so a missing volume never blocks boot.
+- Next: GitHub settings, `.env` on the server over Session Manager, first `prod-*` tag, cutover.
