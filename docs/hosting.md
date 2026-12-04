@@ -12,7 +12,8 @@ ids, IPs or account numbers in it.
 | Path | What |
 |---|---|
 | `/opt/cartmates` | This repo, checked out at a release tag (detached) |
-| `/opt/cartmates/.env` | Secrets. Placed by hand, `chmod 600`. Never in git |
+| `/opt/cartmates/data/.env` | Secrets. Placed by hand, `chmod 600`. Never in git. On the data volume so it survives a rebuild and is in the snapshots |
+| `/opt/cartmates/.env` | A link to `data/.env` (made by the server's user data). Compose reads it from here |
 | `/opt/cartmates/data` | Bot data: `registry.db` and `households/<id>.db` (SQLite, WAL mode) |
 | `/opt/cartmates/data/backups` | Backup sets: `nightly-*`, `predeploy-*`. Also old manual ones (`v1-*`, `pre-m9-*`, `.env.pre-m8`); leave those alone |
 | `/opt/cartmates/DEPLOYED` | Which tag is live, its commit, when, and the previous tag |
@@ -44,9 +45,11 @@ Commands below assume this root shell in `/opt/cartmates`.
 2. Place `.env` (use `.env.example` as the list of keys). Do it in a Session Manager shell, not
    with `aws ssm send-command`: send-command keeps the command text in its history.
    ```sh
-   install -m 600 /dev/null .env
-   nano .env        # paste the values, save
+   install -m 600 /dev/null data/.env
+   nano data/.env   # paste the values, save
+   ls -l .env       # should be a link: .env -> /opt/cartmates/data/.env
    ```
+   On a hand-built server without the link: `ln -s /opt/cartmates/data/.env .env`.
    Leave `DATA_DIR` out. The image sets it to `/data`.
 3. If moving from another machine: stop the bot there first (`docker compose stop`). Then copy
    its `data/registry.db` and `data/households/` (with any `-wal`/`-shm` files) into `data/`.
@@ -241,10 +244,10 @@ Only one instance may carry the tag `Name=cartmates`: CI deploys to every instan
 Retire any hand-made server (or change its tag) before the stack's server goes live.
 
 > **Warning:** changing `AmiId` replaces the server, and changing `InstanceType` stops it (and can
-> replace it). The data volume survives a replacement; the root disk does not, and with it go
-> `.env`, Docker images and the Phoenix traces. Take a backup first (`scripts/backup.sh manual`,
-> and copy `.env` somewhere safe), and follow "Rebuild the server" below rather than just
-> changing the parameter.
+> replace it). The data volume survives a replacement (and `.env` with it); the root disk does
+> not, and with it go Docker images and the Phoenix traces. Take a backup first
+> (`scripts/backup.sh manual`), and follow "Rebuild the server" below rather than just changing
+> the parameter.
 
 ## Rebuild the server
 
@@ -254,7 +257,8 @@ Deploy the stack with `AttachDataVolume=false` to detach the data volume. Then d
 `AttachDataVolume=true` and the new `AmiId`: CloudFormation creates the new server, attaches the
 volume to it, and deletes the old one. (Doing it in one step fails, because the new server would
 try to attach the volume while the old one still holds it.) The new server's user data mounts the
-existing data without formatting it. Wait for `cartmates-ready`, place `.env` again (First-time
-setup step 2), and deploy the live tag with `scripts/deploy.sh <tag>`. The instance id changes, so
+existing data without formatting it and links `.env` back to `data/.env`. Wait for
+`cartmates-ready`, check `ls -l /opt/cartmates/.env`, and deploy the live tag with
+`scripts/deploy.sh <tag>`. The instance id changes, so
 use the new `InstanceId` output for Session Manager. If the data volume itself is lost, create a
 volume from its latest DLM snapshot in the same AZ and restore from there.

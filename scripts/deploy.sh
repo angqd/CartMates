@@ -32,7 +32,7 @@ main() {
     cd "$root"
     say "deploying $tag in $root"
 
-    [[ -f .env ]] || fail ".env is missing in $root (place it by hand, chmod 600; see docs/hosting.md)"
+    [[ -f .env ]] || fail ".env is missing in $root (place it at data/.env by hand, chmod 600; see docs/hosting.md)"
     # Code is never edited on the server. Untracked files (DEPLOYED) don't count.
     if [[ -n "$(git status --porcelain --untracked-files=no)" ]]; then
         git status --short --untracked-files=no >&2

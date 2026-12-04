@@ -236,6 +236,10 @@ Resources:
           mountpoint -q "$data" || mount "$data"
           chmod 700 "$data"
 
+          # .env lives on the data volume so it survives a server rebuild; the repo path is a link.
+          # Never replace a real file someone placed by hand.
+          [ -e "$app/.env" ] && [ ! -L "$app/.env" ] || ln -sfn "$data/.env" "$app/.env"
+
           # Nightly backup, root crontab (same line as scripts/backup.sh and docs/hosting.md)
           line='15 3 * * * /opt/cartmates/scripts/backup.sh nightly >> /var/log/cartmates-backup.log 2>&1'
           { crontab -l 2>/dev/null || true; } | { grep -vF cartmates/scripts/backup.sh || true; } > /root/crontab.new

@@ -113,3 +113,9 @@ account IDs, IPs, tokens or emails. The repo is public.
   within a couple of minutes; cloud-init finished cleanly.
 - The data volume got a UUID-based `fstab` line with `nofail`, so a missing volume never blocks boot.
 - Next: GitHub settings, `.env` on the server over Session Manager, first `prod-*` tag, cutover.
+- `.env` moved to the data volume (`data/.env`, link at `/opt/cartmates/.env`). Before, it sat on the
+  root disk and a server rebuild would lose it, including `CARTMATES_MASTER_KEY` (without which the
+  stored Swiggy logins can't be decrypted). Changing `UserData` stopped and started the server (same
+  instance id); user data only runs on first boot, so the link was also made by hand on the live server.
+- `aws cloudformation deploy` without `--tags` removes stack tags set earlier; always pass
+  `--tags Project=cartmates`. Preview with `--no-execute-changeset` first.
