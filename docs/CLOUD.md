@@ -30,7 +30,7 @@ account IDs, IPs, tokens or emails. The repo is public.
 - [x] CI: GitHub Actions tests + gitleaks on push (green); deploy workflow on `prod-*` tags via OIDC + SSM (written, not yet run)
 - [x] CloudFormation template `infra/cartmates.yaml` (lint + validate pass, NOT deployed)
 - [x] Tore down the hand-made resources and deployed the `cartmates` stack (2026-12-04): server online in SSM, Docker + Compose, data volume mounted at `/opt/cartmates/data`, swap, nightly backup cron, DLM snapshots, budget, OIDC deploy role
-- [ ] GitHub: vars AWS_DEPLOY_ROLE_ARN (stack output) + AWS_REGION, `production` environment (tags `prod-*`, branch main), branch protection requiring `test` + `secrets`, secret scanning + push protection
+- [x] GitHub: vars AWS_DEPLOY_ROLE_ARN + AWS_REGION, `production` environment (tag `prod-*`, branch `main`), `main` protected (PR required, `test` + `secrets` must pass, applies to admins, no force-push/delete), secret scanning + push protection
 - [ ] Cutover from the Mac
 - [ ] Token refresh from the server (does open bug L1 happen there too?)
 - [ ] Upgrade to Paid plan before the Free plan ends
@@ -119,3 +119,11 @@ account IDs, IPs, tokens or emails. The repo is public.
   instance id); user data only runs on first boot, so the link was also made by hand on the live server.
 - `aws cloudformation deploy` without `--tags` removes stack tags set earlier; always pass
   `--tags Project=cartmates`. Preview with `--no-execute-changeset` first.
+
+### 2026-12-04: GitHub settings
+
+- Secret scanning and push protection were already on: GitHub enables them by default on public repos.
+- Set with `gh`: repo variables, the `production` environment with deployment rules (tag `prod-*`,
+  branch `main`), and classic branch protection on `main`. Check names are the job names (`test`,
+  `secrets`). 0 approvals required, since it's a solo repo: the PR is there for the CI gate.
+- From here, every change goes branch -> PR -> green CI -> merge. This note was the first.
