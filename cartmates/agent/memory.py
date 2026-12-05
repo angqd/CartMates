@@ -127,8 +127,9 @@ def speaker_label(conn: sqlite3.Connection, name: str, user_id: int, replied_to:
 
 
 def remember(conn: sqlite3.Connection, role: str, text: str, now: datetime, user_id: int | None = None,
-             *, to_user_id: int | None = None, message_id: int | None = None) -> None:
+             *, to_user_id: int | None = None, message_id: int | None = None) -> int:
     """role is 'user' (text already tagged with the speaker), 'assistant' or 'action'.
-    An assistant row also stores who it answered and the Telegram message id it was sent as."""
-    conn.execute("INSERT INTO chat_memory (ts, role, user_id, text, to_user_id, message_id) VALUES (?, ?, ?, ?, ?, ?)",
-                 (now.isoformat(), role, user_id, text, to_user_id, message_id))
+    An assistant row also stores who it answered and the Telegram message id it was sent as.
+    Returns the new row's id."""
+    return conn.execute("INSERT INTO chat_memory (ts, role, user_id, text, to_user_id, message_id) VALUES (?, ?, ?, ?, ?, ?)",
+                 (now.isoformat(), role, user_id, text, to_user_id, message_id)).lastrowid

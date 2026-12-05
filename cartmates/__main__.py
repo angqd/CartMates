@@ -71,7 +71,7 @@ def handlers_factory(config: Config, outbox: TelegramOutbox):
         # Built even when logged out, so /login can start the first login.
         auth = SwiggyAuth(SecretStore(conn, config.master_key), conn)
         log.info("household %s: swiggy auth: %s", household_id, auth.sync_state())  # local only, no Swiggy call
-        return Handlers(conn, outbox, group, auth, SwiggyClient(auth, config.swiggy_mcp_url),
+        return Handlers(conn, outbox, group, auth, SwiggyClient(auth, config.swiggy_mcp_url, conn=conn),
                         llm, config.free_delivery_min, missing, config.price_tolerance,
                         config.upi_app, config.checkout_timeout_s)
     return make
