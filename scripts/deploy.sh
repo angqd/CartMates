@@ -4,7 +4,8 @@
 #   /opt/cartmates/scripts/deploy.sh prod-2026-12-05      (or prod-2026-12-05.2 for a second one that day)
 #
 # Steps: predeploy backup, fetch tags, check out the tag (detached), record it in DEPLOYED,
-# rebuild and start with the production override, wait for "cartmates ready", prune old images.
+# install the watchdog cron (scripts/watchdog.sh), rebuild and start with the production override,
+# wait for "cartmates ready", prune old images.
 # Exits non-zero if anything fails or the bot doesn't come up. See docs/hosting.md.
 #
 # This script checks out another commit, which can replace this very file while it runs.
@@ -69,6 +70,12 @@ main() {
         echo "previous=${previous:-}"
     } > DEPLOYED
     say "checked out $tag ($commit)"
+
+    # 3b. Scheduled jobs that ship with the code. Rewritten on every deploy; the -x guard keeps an
+    # older tag without the script (a rollback) from failing every 5 minutes.
+    printf '%s\n' "*/5 * * * * root [ -x $root/scripts/watchdog.sh ] && $root/scripts/watchdog.sh >> /var/log/cartmates-watchdog.log 2>&1" \
+        > /etc/cron.d/cartmates-watchdog
+    chmod 644 /etc/cron.d/cartmates-watchdog
 
     # 4. Build and start.
     "${dc[@]}" up -d --build --remove-orphans
