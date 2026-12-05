@@ -66,6 +66,7 @@ def snapshot(config: Config) -> dict:
         "households": reg.execute("SELECT id, status, setup_by FROM households ORDER BY id").fetchall(),
         "chats": reg.execute("SELECT platform, chat_id, household_id FROM chats").fetchall(),
         "files": sorted("backups/v1-*/" + p.name if p.parent.name.startswith("v1-") else
+                        "backups/v1-*" if p.name.startswith("v1-") and p.parent.name == "backups" else
                         str(p.relative_to(config.data_dir)) for p in config.data_dir.rglob("*")),
     }
     reg.close()
