@@ -31,7 +31,7 @@ account IDs, IPs, tokens or emails. The repo is public.
 - [x] CloudFormation template `infra/cartmates.yaml` (lint + validate pass, NOT deployed)
 - [x] Tore down the hand-made resources and deployed the `cartmates` stack (2026-12-04): server online in SSM, Docker + Compose, data volume mounted at `/opt/cartmates/data`, swap, nightly backup cron, DLM snapshots, budget, OIDC deploy role
 - [x] GitHub: vars AWS_DEPLOY_ROLE_ARN + AWS_REGION, `production` environment (tag `prod-*`, branch `main`), `main` protected (PR required, `test` + `secrets` must pass, applies to admins, no force-push/delete), secret scanning + push protection
-- [ ] Cutover from the Mac
+- [x] Cutover from the Mac (2026-12-05): Mac bot stopped, `registry.db` + 2 household DBs moved via a temporary private S3 bucket and a 10-minute presigned URL (bucket deleted after), first release `prod-2026-12-05` live
 - [ ] Token refresh from the server (does open bug L1 happen there too?)
 - [ ] Upgrade to Paid plan before the Free plan ends
 
@@ -127,3 +127,21 @@ account IDs, IPs, tokens or emails. The repo is public.
   branch `main`), and classic branch protection on `main`. Check names are the job names (`test`,
   `secrets`). 0 approvals required, since it's a solo repo: the PR is there for the CI gate.
 - From here, every change goes branch -> PR -> green CI -> merge. This note was the first.
+
+### 2026-12-05: cutover and first deploy
+
+- Moving the data: no inbound ports and no S3 permissions on the server, so a temporary private bucket
+  plus a presigned URL (`curl` on the server) did it. Checked by sha256 on both ends and
+  `PRAGMA integrity_check` on each DB. Bucket deleted straight after.
+- macOS `tar` adds AppleDouble `._*` files (and `LIBARCHIVE.xattr` headers). One was `households/._1.db`,
+  which looks like a household DB. Deleted them; next time use `COPYFILE_DISABLE=1 tar ... --no-xattrs`.
+- `find -size -1k` rounds up to whole KiB, so it matches only empty files. Match by name instead.
+- SSM `AWS-RunShellScript` runs `sh` (dash): `set -o pipefail` fails. Wrap multi-line scripts in `bash <<'EOS'`.
+- The first tag deploy failed safely: OIDC, the deploy role and SSM all worked, but the workflow copied
+  `deploy.sh` to `/tmp`, and the script finds the repo from its own path (`scripts/..`), so it looked
+  in `/` and stopped at "`.env` is missing". Ran the same release by hand from the repo to end the
+  downtime, then fixed the workflow to write the copy to `scripts/.deploy-run.sh`.
+- A tag push uses the workflow file *at that tag*, so the fix only covers tags made after it. To redeploy
+  an older tag (rollback), use "Run workflow" (`workflow_dispatch`) from `main`, which uses `main`'s file.
+- Phoenix starts a few seconds after the bot, so the first span batch fails with "connection refused".
+  Harmless; later batches go through.
