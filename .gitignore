@@ -14,3 +14,5 @@ reference/
 docs/DESIGN.pdf
 docs/site/
 .claude/
+# written and removed by the deploy workflow on the server
+scripts/.deploy-run.sh
