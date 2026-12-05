@@ -32,6 +32,7 @@ account IDs, IPs, tokens or emails. The repo is public.
 - [x] Tore down the hand-made resources and deployed the `cartmates` stack (2026-12-04): server online in SSM, Docker + Compose, data volume mounted at `/opt/cartmates/data`, swap, nightly backup cron, DLM snapshots, budget, OIDC deploy role
 - [x] GitHub: vars AWS_DEPLOY_ROLE_ARN + AWS_REGION, `production` environment (tag `prod-*`, branch `main`), `main` protected (PR required, `test` + `secrets` must pass, applies to admins, no force-push/delete), secret scanning + push protection
 - [x] Cutover from the Mac (2026-12-05): Mac bot stopped, `registry.db` + 2 household DBs moved via a temporary private S3 bucket and a 10-minute presigned URL (bucket deleted after), first release `prod-2026-12-05` live
+- [x] Alerts: CloudWatch status-check alarm -> SNS email (server down/stopped); `scripts/watchdog.sh` cron -> Telegram (bot down/up/crash, disk); uptime log in `data/metrics/`
 - [ ] Token refresh from the server (does open bug L1 happen there too?)
 - [ ] Upgrade to Paid plan before the Free plan ends
 
@@ -145,3 +146,14 @@ account IDs, IPs, tokens or emails. The repo is public.
   an older tag (rollback), use "Run workflow" (`workflow_dispatch`) from `main`, which uses `main`'s file.
 - Phoenix starts a few seconds after the bot, so the first span batch fails with "connection refused".
   Harmless; later batches go through.
+
+### 2026-12-05: alerts
+
+- Two layers: a CloudWatch alarm on `StatusCheckFailed` (`TreatMissingData: breaching`, so a stopped server
+  alarms too) emails through SNS; a 5-minute root cron on the server checks the container and messages
+  Telegram. The cron can't report its own server being down; the alarm can't see the bot. Both are free tier.
+- The watchdog cron is written by `deploy.sh`, not the server's user data: changing `UserData` stops and
+  starts the server, and a deploy-installed cron also stays in step with the code.
+- `docker inspect` on a missing container prints an empty line before failing, so `read` succeeds with
+  empty fields. Check for an empty status, not just the exit code.
+- The bot token reaches `curl` on stdin as a config file (`-K -`), so it's never in `ps` or curl's errors.

@@ -20,7 +20,7 @@ Metadata:
         Parameters: [AmiId, InstanceType, DataVolumeSizeGiB, AttachDataVolume]
       - Label: {default: GitHub deploys}
         Parameters: [GitHubRepo, GitHubEnvironment, GitHubOwnerId, GitHubRepoId, CreateGitHubOidcProvider]
-      - Label: {default: Cost}
+      - Label: {default: Cost and alerts}
         Parameters: [BudgetEmail]
 
 Parameters:
@@ -60,7 +60,7 @@ Parameters:
       replacing the server; then deploy again with true and the new AmiId. See docs/hosting.md.
   BudgetEmail:
     Type: String
-    Description: Email address for budget alerts.
+    Description: Email address for budget alerts and server-down alarms (confirm the SNS email once).
     AllowedPattern: "^[^@\\s]+@[^@\\s]+\\.[^@\\s]+$"
     ConstraintDescription: must be an email address.
   GitHubRepo:
@@ -421,6 +421,41 @@ Resources:
       ResourceTags:
         - {Key: Project, Value: cartmates}
 
+  # ---------------------------------------------------------------- alerts
+  # Server-level only. The bot itself is watched from the server by scripts/watchdog.sh (Telegram).
+  AlertTopic:
+    Type: AWS::SNS::Topic
+    Properties:
+      TopicName: cartmates-alerts
+      Subscription:
+        - {Protocol: email, Endpoint: !Ref BudgetEmail}
+      Tags:
+        - {Key: Project, Value: cartmates}
+
+  ServerDownAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: cartmates-server-down
+      AlarmDescription: >-
+        The CartMates server failed its EC2 status checks (or stopped reporting, e.g. it was stopped)
+        for 3 of the last 5 minutes. Check it with Session Manager; see docs/hosting.md "Alerts".
+      Namespace: AWS/EC2
+      MetricName: StatusCheckFailed
+      Dimensions:
+        - {Name: InstanceId, Value: !Ref Instance}
+      Statistic: Maximum
+      Period: 60
+      EvaluationPeriods: 5
+      DatapointsToAlarm: 3
+      Threshold: 1
+      ComparisonOperator: GreaterThanOrEqualToThreshold
+      # No data means the server isn't running: treat it as down.
+      TreatMissingData: breaching
+      AlarmActions: [!Ref AlertTopic]
+      OKActions: [!Ref AlertTopic]
+      Tags:
+        - {Key: Project, Value: cartmates}
+
 Outputs:
   InstanceId:
     Description: The server. Use it with aws ssm start-session --target.
@@ -433,3 +468,6 @@ Outputs:
     Value: !Ref DataVolume
   SecurityGroupId:
     Value: !GetAtt SecurityGroup.GroupId
+  AlertTopicArn:
+    Description: SNS topic for server alarms (email).
+    Value: !Ref AlertTopic

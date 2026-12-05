@@ -15,6 +15,7 @@ ids, IPs or account numbers in it.
 | `/opt/cartmates/data/.env` | Secrets. Placed by hand, `chmod 600`. Never in git. On the data volume so it survives a rebuild and is in the snapshots |
 | `/opt/cartmates/.env` | A link to `data/.env` (made by the server's user data). Compose reads it from here |
 | `/opt/cartmates/data` | Bot data: `registry.db` and `households/<id>.db` (SQLite, WAL mode) |
+| `/opt/cartmates/data/metrics/uptime.log` | One line per watchdog run (every 5 min): `up` or `down <reason>` |
 | `/opt/cartmates/data/backups` | Backup sets: `nightly-*`, `predeploy-*`. Also old manual ones (`v1-*`, `pre-m9-*`, `.env.pre-m8`); leave those alone |
 | `/opt/cartmates/DEPLOYED` | Which tag is live, its commit, when, and the previous tag |
 
@@ -132,6 +133,24 @@ docker compose -f compose.yml -f compose.prod.yml exec cartmates \
 ```
 
 It is safe to run while the bot is running.
+
+## Alerts
+
+Two layers, because a check on the server can't report the server itself being down.
+
+| What | How | Goes to |
+|---|---|---|
+| Server down or stopped | CloudWatch alarm `cartmates-server-down`: EC2 status checks failing (or no data, e.g. stopped) 3 of 5 minutes. Also sends "OK" when it recovers | Email, via SNS topic `cartmates-alerts` (confirm the subscription email once) |
+| Bot down, back up, crash-restarted; disk ≥ 85% | `scripts/watchdog.sh`, root cron every 5 min (`/etc/cron.d/cartmates-watchdog`, written by `deploy.sh`). "Down" needs 2 failed checks in a row, so a deploy doesn't alert | Telegram, to `ALERT_CHAT_ID` in `data/.env` |
+
+- The watchdog also appends `<time> up|down [reason]` to `data/metrics/uptime.log` every run: the source for an
+  uptime %. Its own log is `/var/log/cartmates-watchdog.log` (only events, not every run).
+- `ALERT_CHAT_ID` is your Telegram user id. Send the bot a private message first (Telegram doesn't let bots
+  message people who never wrote to them), then add `ALERT_CHAT_ID=<id>` to `data/.env`. The bot ignores it.
+- Not covered: the bot process running but stuck. Users will notice first.
+- Test a Telegram alert without touching the bot:
+  `WATCHDOG_CONTAINER=nope WATCHDOG_STATE_DIR=/tmp/wd WATCHDOG_UPTIME_LOG=/tmp/wd/up.log scripts/watchdog.sh` twice
+  (the second run sends "DOWN"), then once without `WATCHDOG_CONTAINER` ("back up"); `rm -r /tmp/wd`.
 
 ## Backups
 
