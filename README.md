@@ -3,6 +3,10 @@
 A household Telegram bot that keeps a shared grocery queue and orders it from Swiggy Instamart.
 Design and milestones: [docs/DESIGN.md](docs/DESIGN.md).
 
+**Before changing code** (people and agents): [docs/DEVELOPING.md](docs/DEVELOPING.md) explains how a change
+reaches production (branch, PR, CI, `prod-*` tag, deploy) and what in the code that path depends on.
+Production runs on AWS ([docs/hosting.md](docs/hosting.md)). Planned agent evals: [docs/eval_plan.md](docs/eval_plan.md).
+
 ## Run locally
 
     python -m venv .venv && .venv/bin/pip install -r requirements.txt
@@ -31,6 +35,8 @@ Settings in `.env`:
 ## Tests
 
     .venv/bin/python -m pytest -q
+
+Use a separate dev bot token locally; the production token runs only on the server (one poller per token).
 
 ## Design doc site
 
