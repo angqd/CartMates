@@ -175,7 +175,7 @@ class Rig:
 
         async def sleep(s):
             self.sleeps.append(s)
-        self.client = SwiggyClient(self.auth, "https://mcp.test/im", httpx2.MockTransport(self.mcp), sleep)
+        self.client = SwiggyClient(self.auth, "https://mcp.test/im", httpx2.MockTransport(self.mcp), sleep, conn=conn)
 
     def seed(self, access="access-1", refresh="refresh-0", expires_in=432000):
         self.auth._save({"client_id": "swiggy-mcp", "access_token": access,

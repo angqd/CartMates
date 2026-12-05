@@ -2,6 +2,8 @@
 import asyncio
 import json
 import logging
+import sqlite3
+import time
 from collections.abc import Awaitable, Callable
 from contextlib import AsyncExitStack, asynccontextmanager
 
@@ -11,6 +13,7 @@ from mcp.client.streamable_http import streamable_http_client
 from mcp.shared.exceptions import MCPError
 
 from cartmates import tracing
+from cartmates.store import usage
 from cartmates.swiggy.auth import SwiggyAuth
 from cartmates.swiggy.errors import LoggedOut, SwiggyToolError, SwiggyUnavailable
 
@@ -63,11 +66,15 @@ def _leaves(exc: BaseException):
 class SwiggyClient:
     def __init__(self, auth: SwiggyAuth, url: str,
                  transport: httpx2.AsyncBaseTransport | None = None,
-                 sleep: Callable[[float], Awaitable[None]] = asyncio.sleep):
+                 sleep: Callable[[float], Awaitable[None]] = asyncio.sleep,
+                 conn: sqlite3.Connection | None = None):
+        """conn: the household's own connection, used only by the lane that owns it, for the swiggy_calls
+        counter. None counts nothing."""
         self.auth = auth
         self.url = url
         self._transport = transport
         self._sleep = sleep
+        self._conn = conn
         self._stack: AsyncExitStack | None = None  # set while a turn is open
         self._session = None
         self._tools_checked = False
@@ -163,15 +170,29 @@ class SwiggyClient:
         Traced as "swiggy:<tool>": the arguments and result, never headers or tokens."""
         with tracing.span(f"swiggy:{tool}", tracing.CHAIN, {"swiggy.tool": tool}) as sp:
             tracing.set_json(sp, "input.value", args)
+            started = time.monotonic()
             try:
                 result = await self._call(sp, tool, args, retry_rate_limit)
-            except Exception as e:
+            except BaseException as e:  # a timeout's cancellation counts as an error too
                 sp.set_attribute("swiggy.status", type(e).__name__)
+                self._count(tool, started, error=True)
                 raise
+            self._count(tool, started, error=False)
             sp.set_attribute("swiggy.status", "ok")
             sp.set_attribute("swiggy.result_chars", len(tracing.dump(result)))
             tracing.set_json(sp, "output.value", result)
             return result
+
+    def _count(self, tool: str, started: float, error: bool) -> None:
+        """Bump swiggy_calls. Sync and a single statement: it runs between awaits, so no transaction is open
+        on the connection (none spans an await), and the statement commits on its own. Best effort: a
+        failed counter never fails the call."""
+        if self._conn is None:
+            return
+        try:
+            usage.bump_swiggy(self._conn, tool, error=error, ms=int((time.monotonic() - started) * 1000))
+        except sqlite3.Error as e:
+            log.warning("could not count the swiggy call (%s)", type(e).__name__)
 
     async def _call(self, sp, tool: str, args: dict, retry_rate_limit: bool) -> dict:
         if self._stack is None:  # outside a turn: a one-off session

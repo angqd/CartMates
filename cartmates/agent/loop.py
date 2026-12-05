@@ -8,11 +8,13 @@ from telegram.error import NetworkError
 
 from cartmates.agent import memory
 from cartmates.agent.errors import TurnFailedAfterChanges, done_so_far
-from cartmates import tracing
+from cartmates import observe, tracing
 from cartmates.agent.llm import LLM, LLMUnavailable, traced_respond
 from cartmates.agent.prompt import SYSTEM_PROMPT
 from cartmates.agent.tools import SCHEMAS, Toolbox
 from cartmates.domain import address
+from cartmates.store import db
+from cartmates.store.usage import TurnUsage, record_turn
 from cartmates.swiggy.errors import LoggedOut, LoggedOutAfterChanges
 from cartmates.telegram.events import Message
 from cartmates.telegram.outbox import Outbox
@@ -59,8 +61,15 @@ async def _run_turn(sp, *, conn: sqlite3.Connection, llm: LLM, swiggy, outbox: O
                          {"role": "user", "content": f"New message from {speaker}: {text}"}]
 
     started = time.monotonic()
-    rounds = tokens_in = tokens_out = 0
-    called: list[str] = []
+    usage = TurnUsage(getattr(llm, "model", type(llm).__name__))
+    called = usage.tools
+
+    def record(outcome: str, memory_id: int | None) -> None:
+        """The turn's token_usage row; sync, so it can join the caller's transaction."""
+        record_turn(conn, usage, ts=now, user_id=event.user_id, outcome=outcome,
+                    duration_ms=int((time.monotonic() - started) * 1000), turn_id=observe.turn_id.get(),
+                    trace_id=observe.current_trace_id(), memory_id=memory_id)
+
     outcome = "replied"
     reply: str | None = None
     capped = False
@@ -71,9 +80,7 @@ async def _run_turn(sp, *, conn: sqlite3.Connection, llm: LLM, swiggy, outbox: O
             except LLMUnavailable:
                 reply, outcome = APOLOGY_DOWN, "llm_down"
                 break
-            rounds += 1
-            tokens_in += turn.input_tokens
-            tokens_out += turn.output_tokens
+            usage.add(turn)
             if not turn.tool_calls:
                 reply = turn.text or _fallback_summary(tools)
                 break
@@ -101,31 +108,40 @@ async def _run_turn(sp, *, conn: sqlite3.Connection, llm: LLM, swiggy, outbox: O
         elif not tools.ended and outcome == "replied" and tools.asked and tools.asked == len(tools.actions):
             outcome = "asked"  # only questions, nothing added
     except LoggedOut:
-        _summarize(sp, rounds, called, tokens_in, tokens_out, "logged_out")
+        _summarize(sp, usage, "logged_out")
         if not tools.actions:
+            with db.transaction(conn):  # the message is replayed later, but these tokens were spent
+                record("logged_out", None)
             raise
-        memory.remember(conn, "user", f"{speaker}: {text}", now, event.user_id)
-        for action in tools.actions:
-            memory.remember(conn, "action", action, now)
+        with db.transaction(conn):
+            user_row = memory.remember(conn, "user", f"{speaker}: {text}", now, event.user_id)
+            for action in tools.actions:
+                memory.remember(conn, "action", action, now)
+            record("logged_out", user_row)
         await _tell_owners_alone(outbox, event, tools)
         raise LoggedOutAfterChanges(tools.actions) from None
     except Exception as e:
-        _summarize(sp, rounds, called, tokens_in, tokens_out, "failed")
-        _remember_failure(conn, tools.actions, speaker, text, now, event.user_id, e)
+        _summarize(sp, usage, "failed")
+        with db.transaction(conn):
+            user_row = _remember_failure(conn, tools.actions, speaker, text, now, event.user_id, e)
+            record("failed", user_row)
         if tools.actions:
             await _tell_owners_alone(outbox, event, tools)
             raise TurnFailedAfterChanges(tools.actions, e) from e
         raise
-    _summarize(sp, rounds, called, tokens_in, tokens_out, outcome)
+    _summarize(sp, usage, outcome)
     tracing.set_text(sp, "output.value", tools.ended or reply)
-    log.info("turn: rounds=%d tools=%s tokens_in=%d tokens_out=%d ms=%d outcome=%s", rounds,
-             ",".join(called) or "-", tokens_in, tokens_out, (time.monotonic() - started) * 1000, outcome)
+    log.info("turn: rounds=%d tools=%s tokens_in=%d tokens_out=%d ms=%d outcome=%s", usage.rounds,
+             ",".join(called) or "-", usage.input_tokens, usage.output_tokens,
+             (time.monotonic() - started) * 1000, outcome)
 
     # propose_order already sent its own message (an order card or the scope question).
     reply_text = tools.ended or reply
-    memory.remember(conn, "user", f"{speaker}: {text}", now, event.user_id)
-    for action in tools.actions:
-        memory.remember(conn, "action", action, now)
+    with db.transaction(conn):  # the usage row commits with the turn's chat_memory rows (DESIGN 17.2)
+        user_row = memory.remember(conn, "user", f"{speaker}: {text}", now, event.user_id)
+        for action in tools.actions:
+            memory.remember(conn, "action", action, now)
+        record(outcome, user_row)
     sent_id = tools.ended_message_id
     if tools.ended:  # the card was the reply, so the owners get their own message
         await _tell_owners_alone(outbox, event, tools)
@@ -170,18 +186,20 @@ def _too_long_reply(actions: list[str]) -> str:
 
 
 def _remember_failure(conn: sqlite3.Connection, actions: list[str], speaker: str, text: str, now: datetime,
-                      user_id: int, error: Exception) -> None:
+                      user_id: int, error: Exception) -> int:
     """A crashed turn still shows in the transcript: the message, what it changed, and (when nothing
-    changed) a failure row so the attempt isn't invisible."""
-    memory.remember(conn, "user", f"{speaker}: {text}", now, user_id)
+    changed) a failure row so the attempt isn't invisible. Returns the user row's id."""
+    user_row = memory.remember(conn, "user", f"{speaker}: {text}", now, user_id)
     for action in actions:
         memory.remember(conn, "action", action, now)
     if not actions:
         memory.remember(conn, "assistant", FAILED_CONNECTION if isinstance(error, NetworkError) else FAILED,
                         now, to_user_id=user_id)
+    return user_row
 
 
-def _summarize(sp, rounds: int, called: list[str], tokens_in: int, tokens_out: int, outcome: str) -> None:
-    sp.set_attributes({"cartmates.rounds": rounds, "cartmates.tools": ",".join(called) or "-",
+def _summarize(sp, usage: TurnUsage, outcome: str) -> None:
+    tokens_in, tokens_out = usage.input_tokens, usage.output_tokens
+    sp.set_attributes({"cartmates.rounds": usage.rounds, "cartmates.tools": ",".join(usage.tools) or "-",
                        "cartmates.outcome": outcome, "llm.token_count.prompt": tokens_in,
                        "llm.token_count.completion": tokens_out, "llm.token_count.total": tokens_in + tokens_out})

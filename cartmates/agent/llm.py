@@ -29,8 +29,10 @@ class LLMTurn:
     """Either final text, or tool calls to run."""
     text: str | None = None
     tool_calls: list[ToolCall] = field(default_factory=list)
-    input_tokens: int = 0
-    output_tokens: int = 0
+    input_tokens: int = 0          # includes cached_input_tokens
+    output_tokens: int = 0         # includes reasoning_tokens
+    cached_input_tokens: int = 0
+    reasoning_tokens: int = 0
 
 
 class LLM(Protocol):
@@ -99,8 +101,16 @@ class OpenAILLM:
                  for item in response.output if item.type == "function_call"]
         usage = getattr(response, "usage", None)
         return LLMTurn(text=response.output_text or None, tool_calls=calls,
-                       input_tokens=getattr(usage, "input_tokens", 0) or 0,
-                       output_tokens=getattr(usage, "output_tokens", 0) or 0)
+                       input_tokens=_count(usage, "input_tokens"),
+                       output_tokens=_count(usage, "output_tokens"),
+                       cached_input_tokens=_count(getattr(usage, "input_tokens_details", None), "cached_tokens"),
+                       reasoning_tokens=_count(getattr(usage, "output_tokens_details", None), "reasoning_tokens"))
+
+
+def _count(obj, name: str) -> int:
+    """A token count from the usage object, 0 when it (or the details holding it) is missing."""
+    value = getattr(obj, name, 0) if obj is not None else 0
+    return value if isinstance(value, int) else 0
 
 
 class ScriptedLLM:

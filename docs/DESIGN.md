@@ -748,7 +748,7 @@ Who        Angad 58% · Shounak 42% of tokens
 
 - Cost comes from per-model prices in `.env` (`LLM_PRICE_IN`, `LLM_PRICE_OUT` per 1M tokens, and a USD to INR rate),
   never hard-coded. It is an estimate; the OpenAI bill is the real number.
-- The Swiggy line comes from `swiggy_calls` (migration 010).
+- The Swiggy line comes from `swiggy_calls` (migration 011).
 - The "Who" line is a per-person share; decide when building whether it stays.
 - Maybe `/api-stats turn`: the last turn round by round, for prompt work.
 
