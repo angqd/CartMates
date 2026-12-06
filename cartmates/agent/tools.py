@@ -61,6 +61,7 @@ SCHEMAS = [
         {"ref": {"type": "string", "description": "A ref such as p1v2 from search_catalog or go_to_items."},
          "qty": _QTY, "owners": _OWNERS, "original_text": _TEXT}, ["ref", "qty", "original_text"]),
     _fn("ask_variant", "Ask the sender to pick between 2-4 variants with buttons (the bot adds the other in-stock variants of that search behind a More button). "
+        "It is also how you show options: use it when someone asks to see, list or compare a product's options. "
         "The bot posts the question with its numbered options and buttons itself: never list or repeat that item's options in your reply. "
         "Does not end your turn: call it once for each ambiguous item, keep going with the other items, then write one short summary.",
         {"question": {"type": "string", "description": "A short question shown above the buttons."},
