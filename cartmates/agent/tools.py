@@ -18,7 +18,7 @@ from cartmates.telegram.outbox import Mention, Outbox
 log = logging.getLogger(__name__)
 
 SHOW_PRODUCTS, SHOW_VARIANTS = 20, 6
-MAX_CANDIDATES = 24  # picks plus the "More options" extras
+MAX_CANDIDATES = 15  # picks plus the extras behind More: 3 pages of 5
 
 
 @dataclass(frozen=True)
@@ -60,8 +60,9 @@ SCHEMAS = [
     _fn("add_to_queue", "Add one variant from a search made in THIS turn to the queue.",
         {"ref": {"type": "string", "description": "A ref such as p1v2 from search_catalog or go_to_items."},
          "qty": _QTY, "owners": _OWNERS, "original_text": _TEXT}, ["ref", "qty", "original_text"]),
-    _fn("ask_variant", "Ask the sender to pick between 2-4 variants with buttons (the bot adds the other in-stock variants of that search behind a More button and writes the labels). Does not end your turn: "
-        "call it once for each ambiguous item, keep going with the other items, then write one short summary.",
+    _fn("ask_variant", "Ask the sender to pick between 2-4 variants with buttons (the bot adds the other in-stock variants of that search behind a More button). "
+        "The bot posts the question with its numbered options and buttons itself: never list or repeat that item's options in your reply. "
+        "Does not end your turn: call it once for each ambiguous item, keep going with the other items, then write one short summary.",
         {"question": {"type": "string", "description": "A short question shown above the buttons."},
          "refs": {"type": "array", "items": {"type": "string"}, "minItems": 2, "maxItems": 4},
          "qty": _QTY, "owners": _OWNERS, "original_text": _TEXT}, ["question", "refs", "qty", "original_text"]),
@@ -250,7 +251,8 @@ class Toolbox:
         pending.set_message_id(self.conn, pending_id, sent_id)
         self.asked += 1
         self.actions.append(f'asked {self.user_name} "{question}" (question #{pending_id})')
-        return f"Question #{pending_id} sent; keep going with the other items, then write one short summary reply."
+        return (f"Question #{pending_id} with its options and buttons is already in the chat. Do not list or mention "
+                "this item's options in your reply. Keep going with the other items, then reply briefly about them.")
 
     async def close_question(self, args: dict) -> str:
         question_id = args.get("question_id")

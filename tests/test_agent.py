@@ -225,15 +225,14 @@ def test_ask_variant_sends_buttons_and_the_turn_goes_on_to_a_summary(rig):
             return f
     f = run(go())
     assert len(f.llm.sent) == 3  # the turn goes on after ask_variant, to the model's summary
-    assert f.tool_output(2, "c-ask_variant") == \
-        "Question #1 sent; keep going with the other items, then write one short summary reply."
+    assert f.tool_output(2, "c-ask_variant") == (
+        "Question #1 with its options and buttons is already in the chat. Do not list or mention "
+        "this item's options in your reply. Keep going with the other items, then reply briefly about them.")
     msg, summary = f.outbox.sent
     assert summary.text == "Pick one above." and summary.buttons is None
     assert msg.text == ("Which one?\n\n1) Farmfresh Toned Milk · 500 ml x 4 · ₹116\n"
                         "2) Meadow Oat Drink · 200 ml · ₹40") and msg.reply_to == 10
-    assert msg.buttons == [[("1) Farmfr… · 500 ml x 4 · ₹116", "v:1:0")],
-                           [("2) Meadow Oat… · 200 ml · ₹40", "v:1:1")],
-                           [("None of these", "v:1:x")]]
+    assert msg.buttons == [[("1", "v:1:0"), ("2", "v:1:1")], [("None of these", "v:1:x")]]
     row = rig.conn.execute("SELECT * FROM pending").fetchone()
     payload = json.loads(row["payload_json"])
     assert (row["kind"], row["user_id"], payload["qty"], payload["owners"]) == ("variant", 1, 2, [1, 2])
@@ -271,7 +270,7 @@ def test_both_open_questions_can_be_answered_by_tapping_their_own_messages(rig):
             await f.ask("instant coffee", message_id=11)
             chicken, coffee = [m for m in f.outbox.sent if m.buttons]
             await f.tap(chicken.buttons[0][0][1])  # Farmfresh, from the first message
-            await f.tap(coffee.buttons[1][0][1])  # Oat, from the second
+            await f.tap(coffee.buttons[0][1][1])  # Oat, from the second
             return f
     f = run(go())
     first, second = lines(rig.conn)
@@ -294,7 +293,7 @@ def test_next_turn_snapshot_lists_every_open_question_oldest_first(rig):
     block = snap.split("Open questions:\n")[1].splitlines()
     asked = [l for l in block if l.startswith("  #")]
     assert len(asked) == 2
-    assert asked[0].startswith("  #1 Priya (sender's), 0 min ago: Which chicken? Options: Farmfresh Toned Milk")
+    assert asked[0].startswith("  #1 Priya (sender's), 0 min ago: Which chicken? Options: 1) Farmfresh Toned Milk")
     assert asked[1].startswith("  #2 Priya (sender's), 0 min ago: Which instant coffee?")
 
 
@@ -325,7 +324,7 @@ def test_asker_taps_a_variant_and_the_line_is_added(rig):
         .startswith("added #1 Meadow Oat Drink")
 
 
-# ---- the full search view, More options and short names ----
+# ---- the search view, paged questions and short names ----
 
 def snack_turns(*picks):
     return [use(call("search_catalog", query="snacks")),
@@ -356,49 +355,113 @@ def test_ask_variant_with_two_picks_pages_the_rest_of_the_search(rig):
             return f
     f = run(go())
     (msg,) = [m for m in f.outbox.sent if m.buttons]
-    assert [b[0][0] for b in msg.buttons[:4]] == [
-        "1) Pudina · 40 g · ₹31", "2) Sour Cream · 40 g · ₹34", "3) Cheese · 40 g · ₹32", "4) Cheese · 80 g · ₹50"]
-    assert all(len(b[0][0]) <= 30 for b in msg.buttons)
-    assert "1) SuperYou Chips - Pudina · 40 g · ₹31" in msg.text  # the full short name is in the text
-    assert [b[0][1] for b in msg.buttons] == ["v:1:0", "v:1:1", "v:1:2", "v:1:3", "v:1:m1", "v:1:x"]
-    assert msg.buttons[4][0][0] == "More options ▸" and msg.buttons[5][0][0] == "None of these"
+    # text and buttons show the same five options; the full short name is in the text
+    assert msg.text == ("Which chips?\n\n"
+                        "1) SuperYou Chips - Pudina · 40 g · ₹31\n"
+                        "2) SuperYou Chips - Sour Cream · 40 g · ₹34\n"
+                        "3) SuperYou Chips - Cheese · 40 g · ₹32\n"
+                        "4) SuperYou Chips - Cheese · 80 g · ₹50\n"
+                        "5) SuperYou Chips - Masala · 40 g · ₹33\n\n"
+                        "Page 1 of 3")
+    assert msg.buttons == [[("1", "v:1:0"), ("2", "v:1:1"), ("3", "v:1:2"), ("4", "v:1:3"), ("5", "v:1:4")],
+                           [("More ▸", "v:1:m1"), ("None of these", "v:1:x")]]
     payload = json.loads(rig.conn.execute("SELECT payload_json FROM pending").fetchone()[0])
     assert len(payload["options"]) == 12  # 2 picks, then 10 more in-stock variants; OUT ones left out
     assert [o["sku"] for o in payload["options"][:4]] == ["SKUB0001", "SKUB0004", "SKUB0002", "SKUB0020"]
 
 
-def test_more_edits_the_same_message_and_wraps_after_the_last_page(rig):
+def test_more_and_back_page_text_and_buttons_together_without_wrapping(rig):
     async def go():
         async with AgentFlow(rig, snack_turns("p1v1", "p4v1")) as f:
             await f.ask("chips")
             await f.tap("v:1:m1")
             await f.tap("v:1:m2")
-            await f.tap("v:1:m0")
+            await f.tap("v:1:m1")  # Back from the last page
+            await f.tap("v:1:m9")  # a stale page falls back to the first
             return f
     f = run(go())
-    assert len(f.llm.sent) == 3  # no model call for More
-    # paging keeps the full numbered list in the text, not just the question
-    assert [e[:2] for e in f.outbox.edited] == [(GROUP, 77)] * 3
-    assert all(e[2].startswith("Which chips?\n\n1) SuperYou Chips - Pudina") for e in f.outbox.edited)
-    page2, page3, page1 = f.outbox.edited_buttons
-    assert [b[0][1] for b in page2] == ["v:1:4", "v:1:5", "v:1:6", "v:1:7", "v:1:m2", "v:1:x"]
-    assert [b[0][1] for b in page3] == ["v:1:8", "v:1:9", "v:1:10", "v:1:11", "v:1:m0", "v:1:x"]  # last page: More wraps
-    assert page1[0][0][0] == "1) Pudina · 40 g · ₹31" and page1[4][0][1] == "v:1:m1"
+    assert len(f.llm.sent) == 3  # no model call for More or Back
+    assert [e[:2] for e in f.outbox.edited] == [(GROUP, 77)] * 4
+    page2, page3, back2, stale = [e[2] for e in f.outbox.edited]
+    assert page2.startswith("Which chips?\n\n6) SuperYou Chips - Tomato · 40 g · ₹35\n")
+    assert page2.endswith("10) SuperYou Chips - Chaat · 40 g · ₹40\n\nPage 2 of 3") and "\n5) " not in page2
+    assert page3.endswith("12) SuperYou Chips - Chilli · 40 g · ₹42\n\nPage 3 of 3") and "\n11) " in page3
+    assert back2 == page2 and stale.endswith("Page 1 of 3")
+    b2, b3, bback, bstale = f.outbox.edited_buttons
+    assert b2 == [[(str(n), f"v:1:{n - 1}") for n in range(6, 11)],
+                  [("◂ Back", "v:1:m0"), ("More ▸", "v:1:m2"), ("None of these", "v:1:x")]]
+    assert b3 == [[("11", "v:1:10"), ("12", "v:1:11")],
+                  [("◂ Back", "v:1:m1"), ("None of these", "v:1:x")]]  # last page: no More, no wrap
+    assert bback == b2 and bstale[1] == [("More ▸", "v:1:m1"), ("None of these", "v:1:x")]
     assert rig.conn.execute("SELECT count(*) FROM pending").fetchone()[0] == 1  # still open
     assert lines(rig.conn) == []
 
 
-def test_tapping_an_option_on_page_two_adds_that_sku(rig):
+def test_tapping_a_number_on_page_two_adds_that_option(rig):
     async def go():
         async with AgentFlow(rig, snack_turns("p1v1", "p4v1")) as f:
             await f.ask("chips")
             await f.tap("v:1:m1")
-            await f.tap("v:1:5")
+            await f.tap(f.outbox.edited_buttons[-1][0][0][1])  # "6"
             return f
     f = run(go())
     (line,) = lines(rig.conn)
-    assert (line["sku_id"], line["variant"]) == ("SKUB0005", "40 g")  # Tomato: index 5 of the full list
+    assert (line["sku_id"], line["variant"]) == ("SKUB0005", "40 g")  # Tomato: option 6, index 5 of the full list
     assert f.outbox.edited[-1][2].startswith("✅ SuperYou Chips - Tomato (40 g) ×1")  # short name
+
+
+def test_three_options_fit_one_page_with_no_page_line_or_paging(rig):
+    async def go():
+        async with AgentFlow(rig, [use(call("search_catalog", query="coffee")),
+                                   use(call("ask_variant", question="Which coffee?", refs=["p1v1", "p2v1"], qty=1,
+                                            original_text="coffee")),
+                                   say("Pick one above.")]) as f:
+            await f.ask("coffee")
+            return f
+    with pytest.MonkeyPatch.context() as mp:
+        _coffee_search(mp, 3)
+        f = run(go())
+    (msg,) = [m for m in f.outbox.sent if m.buttons]
+    assert msg.text == ("Which coffee?\n\n1) Brew 1 Coffee · 100 g · ₹101\n2) Brew 2 Coffee · 100 g · ₹102\n"
+                        "3) Brew 3 Coffee · 100 g · ₹103")
+    assert msg.buttons == [[("1", "v:1:0"), ("2", "v:1:1"), ("3", "v:1:2")], [("None of these", "v:1:x")]]
+
+
+def test_a_twenty_product_search_is_capped_at_fifteen_options_picks_first(rig):
+    async def go():
+        async with AgentFlow(rig, [use(call("search_catalog", query="coffee")),
+                                   use(call("ask_variant", question="Which coffee?", refs=["p18v1", "p3v1"], qty=1,
+                                            original_text="coffee")),
+                                   say("Pick one above.")]) as f:
+            await f.ask("coffee")
+            await f.tap("v:1:m2")
+            return f
+    with pytest.MonkeyPatch.context() as mp:
+        _coffee_search(mp, 20)
+        f = run(go())
+    options = json.loads(rig.conn.execute("SELECT payload_json FROM pending").fetchone()[0])["options"]
+    assert len(options) == 15 and [o["name"] for o in options[:3]] == ["Brew 18 Coffee", "Brew 3 Coffee", "Brew 1 Coffee"]
+    (msg,) = [m for m in f.outbox.sent if m.buttons]
+    assert msg.text.endswith("Page 1 of 3")
+    assert f.outbox.edited[-1][2].endswith("15) Brew 14 Coffee · 100 g · ₹114\n\nPage 3 of 3")
+    assert f.outbox.edited_buttons[-1][1] == [("◂ Back", "v:1:m1"), ("None of these", "v:1:x")]
+
+
+def _coffee_search(mp, n):
+    """The fake Swiggy answers "coffee" with n one-variant products."""
+    import test_swiggy
+    found = {"nextOffset": None, "similarProducts": [], "products": [
+        {"displayName": f"Brew {i} Coffee", "brand": "Brew", "variations": [
+            {"spinId": f"SPINC{i:04d}", "skuId": f"SKUC{i:04d}", "quantityDescription": "100 g",
+             "price": {"mrp": 200, "offerPrice": 100 + i}, "isInStockAndAvailable": True, "maxQuantity": 5}]}
+        for i in range(1, n + 1)]}
+    real = test_swiggy.FakeMcp.tool_result
+
+    def tool_result(name, args):
+        if name == "search_products" and args.get("query") == "coffee":
+            return {"content": [{"type": "text", "text": "x"}, {"type": "text", "text": json.dumps(found)}]}
+        return real(name, args)
+    mp.setattr(test_swiggy.FakeMcp, "tool_result", staticmethod(tool_result))
 
 
 def test_picks_from_the_first_ref_search_supply_the_extras(rig):
@@ -655,8 +718,8 @@ def test_snapshot_has_ids_owners_total_and_minimum(tmp_path):
     pending.create_variant(c, 1, {"question": "Which milk?", "options": [{"name": "A", "size": "1 L"}]})
     pending.create_variant(c, 1, {"question": "Which tea?", "options": [{"name": "B", "size": "250 g"}]})
     two = memory.build_snapshot(c, 1, now, 199)
-    assert "Open questions:\n  #1 Priya (sender's), 0 min ago: Which milk? Options: A 1 L\n" \
-        "  #2 Priya (sender's), 0 min ago: Which tea? Options: B 250 g" in two
+    assert "Open questions:\n  #1 Priya (sender's), 0 min ago: Which milk? Options: 1) A 1 L\n" \
+        "  #2 Priya (sender's), 0 min ago: Which tea? Options: 1) B 250 g" in two
     assert "Priya, 0 min ago" in memory.build_snapshot(c, 2, now, 199)  # not marked as the sender's
 
 

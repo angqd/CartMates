@@ -359,9 +359,10 @@ class Handlers:
             await self.outbox.edit(tap.chat_id, tap.message_id, "No problem — tell me what you want instead")
             await self.outbox.answer_tap(tap.tap_id)
             return
-        if choice[:1] == "m" and choice[1:].isdigit():  # "More options": same message, next page, no model call
-            await self.outbox.edit(tap.chat_id, tap.message_id, pending.variant_text(p["question"], p["options"]),
-                                   pending.variant_buttons(question["id"], p["options"], int(choice[1:])))
+        if choice[:1] == "m" and choice[1:].isdigit():  # More / Back: same message, another page, no model call
+            page = int(choice[1:])
+            await self.outbox.edit(tap.chat_id, tap.message_id, pending.variant_text(p["question"], p["options"], page),
+                                   pending.variant_buttons(question["id"], p["options"], page))
             await self.outbox.answer_tap(tap.tap_id)
             return
         if not (choice.isdigit() and int(choice) < len(p["options"])):

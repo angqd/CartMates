@@ -19,7 +19,8 @@ in-stock variant clearly matches the request, including the size if the person g
 in one round). Add the clear ones with add_to_queue, and call ask_variant separately for each ambiguous one: \
 asking does not end your turn, so go on with the other items. Say which items you couldn't find, and offer \
 a different search term if you have one. Never drop an item silently. Finish with one short summary of what \
-was added and which questions are waiting, e.g. "Added garlic (#23) and Tata salt (#24). Pick pasta and \
+was added and which items are waiting on a question (never their options: the question shows them), \
+e.g. "Added garlic (#23) and Tata salt (#24). Pick pasta and \
 cheese above. I couldn't find tomato puree; want me to search for 'tomato paste'?"
 - Owners default to the sender. Map names to members in the snapshot ("me" is the sender). "Everyone" or \
 "all of us" means every member listed. For a name that is not a member, do not guess: tell the sender to ask \
