@@ -13,7 +13,6 @@ IST = timezone(timedelta(hours=5, minutes=30))  # a fixed offset: slim Docker im
 WINDOW_MESSAGES = 20
 WINDOW_AGE = timedelta(hours=12)
 MAX_QUESTIONS = 10
-SHOWN_OPTIONS = 4  # for old pending rows that have no "picked"
 REPLY_TEXT_CAP = 120
 
 
@@ -58,12 +57,11 @@ def _since(created_at: str, now: datetime) -> str:
 
 def _question_line(conn: sqlite3.Connection, q: dict, sender: int, now: datetime) -> str:
     p = q["payload"]
-    shown = p["options"][:p.get("picked") or SHOWN_OPTIONS]  # the agent's picks, not the "More" extras
-    names = "; ".join(f"{short_name(o['name'])} {o['size']}" for o in shown)
-    more = f"; (+{len(p['options']) - len(shown)} more)" if len(p["options"]) > len(shown) else ""
+    # Every option, numbered as on the buttons, so a typed "12" or "the 500 g one" can be resolved.
+    names = "; ".join(f"{n}) {short_name(o['name'])} {o['size']}" for n, o in enumerate(p["options"], 1))
     mine = " (sender's)" if q["user_id"] == sender else ""
     return (f"  #{q['id']} {name_of(conn, q['user_id'])}{mine}, {_since(q['created_at'], now)} ago: "
-            f"{p['question']} Options: {names}{more}")
+            f"{p['question']} Options: {names}")
 
 
 def _open_questions(conn: sqlite3.Connection, sender: int, now: datetime) -> list[str]:

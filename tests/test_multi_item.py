@@ -49,13 +49,13 @@ def test_five_items_add_two_ask_two_report_one_missing_and_one_summary(rig):
     f = run(go())
     assert [l["name"] for l in lines(rig.conn)] == ["Farmfresh Toned Milk", "Meadow Oat Drink"]
     assert f.tool_output(3, "s-puree") == 'No results for "tomato puree".'
-    assert f.tool_output(3, "q-pasta").startswith("Question #1 sent")
+    assert f.tool_output(3, "q-pasta").startswith("Question #1 with its options and buttons is already in the chat")
     pasta, cheese, summary = f.outbox.sent
     assert (pasta.text.split("\n")[0], cheese.text.split("\n")[0], summary.text) == (PASTA, CHEESE, SUMMARY)
     assert summary.buttons is None and f.outbox.sent[-1] is summary
-    assert [b[0][1] for b in pasta.buttons] == ["v:1:0", "v:1:1", "v:1:x"]  # its own search: milk and oat only
-    assert cheese.buttons[0][0][0].startswith("1) Pudina") and cheese.buttons[1][0][0].startswith("2) Cheese")
-    assert cheese.buttons[0][0][1] == "v:2:0" and cheese.buttons[-1][0][1] == "v:2:x"
+    assert [[d for _, d in row] for row in pasta.buttons] == [["v:1:0", "v:1:1"], ["v:1:x"]]  # milk and oat only
+    assert "\n1) SuperYou Chips - Pudina" in cheese.text and "\n2) SuperYou Chips - Cheese" in cheese.text
+    assert cheese.buttons[0][0] == ("1", "v:2:0") and cheese.buttons[-1][-1] == ("None of these", "v:2:x")
     options = {r["id"]: [o["sku"] for o in json.loads(r["payload_json"])["options"]]
                for r in rig.conn.execute("SELECT id, payload_json FROM pending")}
     assert options[1] == ["SKU0000001", "SKU0000003"]

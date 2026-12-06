@@ -4,11 +4,11 @@ import sqlite3
 from datetime import datetime, timedelta, timezone
 
 from cartmates.domain.queue import name_of, now_iso, rupees
-from cartmates.swiggy.names import button_labels, option_lines
+from cartmates.swiggy.names import option_lines
 
 VARIANT_TTL = timedelta(minutes=30)
 LOGOUT_TTL = timedelta(minutes=10)
-PAGE_SIZE = 4
+PAGE_SIZE = 5
 
 
 def _create(conn: sqlite3.Connection, kind: str, user_id: int, payload: dict, ttl: timedelta = VARIANT_TTL) -> int:
@@ -41,21 +41,33 @@ def page_count(options: list[dict]) -> int:
     return max(1, -(-len(options) // PAGE_SIZE))
 
 
-def variant_text(question: str, options: list[dict]) -> str:
-    """The question with every option written out in full, so nothing is cut off on a phone."""
-    return f"{question}\n\n{option_lines(options, rupees)}"
+def _page(options: list[dict], page: int) -> int:
+    """An out-of-range page (a stale button) falls back to the first."""
+    return page if 0 <= page < page_count(options) else 0
+
+
+def variant_text(question: str, options: list[dict], page: int = 0) -> str:
+    """The question, then one page of options numbered over the whole list, then "Page 2 of 3" if there are more."""
+    page = _page(options, page)
+    first = page * PAGE_SIZE
+    text = f"{question}\n\n{option_lines(options[first:first + PAGE_SIZE], rupees, first + 1)}"
+    pages = page_count(options)
+    return f"{text}\n\nPage {page + 1} of {pages}" if pages > 1 else text
 
 
 def variant_buttons(pending_id: int, options: list[dict], page: int = 0) -> list[list[tuple[str, str]]]:
-    """One page of options, then "More options" (when there are several pages) and "None of these".
+    """The same page as variant_text: one row of numbers, then Back / More / None of these.
     Callbacks: v:<id>:<option index in the full list>, v:<id>:m<page to show>, v:<id>:x."""
-    page = page if 0 <= page < page_count(options) else 0
+    page = _page(options, page)
     first = page * PAGE_SIZE
-    labels = button_labels(options, rupees)[first:first + PAGE_SIZE]  # numbered over the whole list, like the text
-    rows = [[(label, f"v:{pending_id}:{first + i}")] for i, label in enumerate(labels)]
-    if len(options) > PAGE_SIZE:
-        rows.append([("More options ▸", f"v:{pending_id}:m{(page + 1) % page_count(options)}")])
-    rows.append([("None of these", f"v:{pending_id}:x")])
+    count = len(options[first:first + PAGE_SIZE])
+    rows = [[(str(first + i + 1), f"v:{pending_id}:{first + i}") for i in range(count)]]
+    nav = []
+    if page > 0:
+        nav.append(("◂ Back", f"v:{pending_id}:m{page - 1}"))
+    if page + 1 < page_count(options):
+        nav.append(("More ▸", f"v:{pending_id}:m{page + 1}"))
+    rows.append(nav + [("None of these", f"v:{pending_id}:x")])
     return rows
 
 

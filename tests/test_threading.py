@@ -106,7 +106,7 @@ def test_snapshot_lists_everyones_open_questions_and_marks_the_senders(rig):
     assert "(sender's)" not in block[1]
 
 
-def test_open_questions_show_only_the_picks_cap_at_ten_and_old_rows_show_four(rig):
+def test_open_questions_list_every_option_numbered_and_cap_at_ten(rig):
     add_member(rig.conn, 1, "Priya")
     options = [{"name": f"Brand {i} Coffee", "size": "50 g"} for i in range(7)]
     pending.create_variant(rig.conn, 1, {"question": "Old?", "options": options})  # no "picked"
@@ -122,8 +122,8 @@ def test_open_questions_show_only_the_picks_cap_at_ten_and_old_rows_show_four(ri
     pending.create_variant(rig.conn, 1, {"question": "Old?", "options": options})
     pending.create_variant(rig.conn, 1, {"question": "New?", "options": options, "picked": 2})
     old, new = memory.build_snapshot(rig.conn, 1, datetime.now(timezone.utc), 199).split("Open questions:\n")[1].splitlines()[:2]
-    assert old.endswith("Brand 0 Coffee 50 g; Brand 1 Coffee 50 g; Brand 2 Coffee 50 g; Brand 3 Coffee 50 g; (+3 more)")
-    assert new.endswith("Options: Brand 0 Coffee 50 g; Brand 1 Coffee 50 g; (+5 more)")
+    every = "; ".join(f"{i + 1}) Brand {i} Coffee 50 g" for i in range(7))  # all of them, so a typed "7" resolves
+    assert old.endswith(f"Options: {every}") and new.endswith(f"Options: {every}")
 
 
 # ---- close_question ----
