@@ -464,6 +464,35 @@ def _coffee_search(mp, n):
     mp.setattr(test_swiggy.FakeMcp, "tool_result", staticmethod(tool_result))
 
 
+def test_show_me_the_options_gets_the_paged_question_not_a_text_list(rig):
+    turns = [use(call("search_catalog", query="coffee")),
+             use(call("ask_variant", question="Which coffee?", refs=["p1v1", "p2v1"], qty=1, original_text="coffee")),
+             say("Here you go, pick one above.")]
+
+    async def go():
+        async with AgentFlow(rig, turns) as f:
+            await f.ask("show me the coffee options")
+            return f
+    with pytest.MonkeyPatch.context() as mp:
+        _coffee_search(mp, 20)
+        f = run(go())
+    (msg,) = [m for m in f.outbox.sent if m.buttons]
+    assert msg.text == ("Which coffee?\n\n"
+                        "1) Brew 1 Coffee · 100 g · ₹101\n2) Brew 2 Coffee · 100 g · ₹102\n"
+                        "3) Brew 3 Coffee · 100 g · ₹103\n4) Brew 4 Coffee · 100 g · ₹104\n"
+                        "5) Brew 5 Coffee · 100 g · ₹105\n\nPage 1 of 3")
+    assert msg.buttons == [[("1", "v:1:0"), ("2", "v:1:1"), ("3", "v:1:2"), ("4", "v:1:3"), ("5", "v:1:4")],
+                           [("More ▸", "v:1:m1"), ("None of these", "v:1:x")]]
+    replies = [t for t in f.texts() if t != msg.text]
+    assert replies and not any("Brew" in t for t in replies)
+
+
+def test_prompt_and_ask_variant_schema_both_carry_the_browse_rule():
+    schema = next(s for s in SCHEMAS if s["name"] == "ask_variant")
+    assert "see, list or compare" in SYSTEM_PROMPT
+    assert "see, list or compare" in schema["description"]
+
+
 def test_picks_from_the_first_ref_search_supply_the_extras(rig):
     turns = [use(call("search_catalog", query="snacks")), use(call("search_catalog", query="milk")),
              use(call("ask_variant", question="Which?", refs=["p13v1", "p1v1"], qty=1, original_text="x")),
