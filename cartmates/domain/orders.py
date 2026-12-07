@@ -25,6 +25,7 @@ log = logging.getLogger(__name__)
 
 IN_FLIGHT = ("claimed", "quoting", "checking_out")
 HISTORY_LIMIT = 10
+HISTORY_ITEMS = 8  # items per order in the agent's order_history list
 UNAVAILABLE = "Swiggy isn't reachable right now, try again in a bit."
 
 
@@ -345,7 +346,8 @@ def resolve(conn: sqlite3.Connection, order_id: int, outcome: str, user_id: int)
 
 # ---- history and status ----
 
-def history_list(conn: sqlite3.Connection, limit: int = HISTORY_LIMIT) -> str:
+def history_list(conn: sqlite3.Connection, limit: int = HISTORY_LIMIT, items: bool = False) -> str:
+    """Newest first. With items, each order gets one more line naming what it held and who it was for."""
     rows = conn.execute("SELECT * FROM orders WHERE status != 'superseded' ORDER BY id DESC LIMIT ?",
                         (limit,)).fetchall()
     if not rows:
@@ -356,7 +358,32 @@ def history_list(conn: sqlite3.Connection, limit: int = HISTORY_LIMIT) -> str:
         who = name_of(conn, o["orderer"] or o["proposed_by"])
         out.append(f"#{o['id']} {(o['placed_at'] or o['proposed_at'])[:10]} {who} "
                    f"{rupees(total) if total is not None else '-'} {o['status']}")
+        if items:
+            out.append("  " + _items_compact(conn, o["id"]))
     return "\n".join(out)
+
+
+def _order_items(conn: sqlite3.Connection, order_id: int) -> list[tuple[str, str, int | None]]:
+    """(label, owners, line price or None) per item: what was placed, else what the proposal covered."""
+    rows = conn.execute("SELECT * FROM order_items WHERE order_id=? ORDER BY id", (order_id,)).fetchall()
+    if rows:
+        return [(f"{short_name(it['name'])}{' ' + it['variant'] if it['variant'] else ''} x{it['qty']}",
+                 ", ".join(name_of(conn, r[0]) for r in conn.execute(
+                     "SELECT user_id FROM order_item_owners WHERE order_item_id=? ORDER BY user_id", (it["id"],))),
+                 it["line_price_paise"]) for it in rows]
+    return [(_label(l, l["qty_at_proposal"]), owner_names(conn, l["line_id"]), None)
+            for l in proposal_lines(conn, order_id)]
+
+
+def _items_compact(conn: sqlite3.Connection, order_id: int) -> str:
+    """'items: E1 1 pc x2 for Priya, Rohan; ...', capped at HISTORY_ITEMS with a pointer to the detail."""
+    found = _order_items(conn, order_id)
+    if not found:
+        return "items: none recorded"
+    text = "; ".join(f"{label} for {owners}" for label, owners, _ in found[:HISTORY_ITEMS])
+    if len(found) > HISTORY_ITEMS:
+        text += f"; +{len(found) - HISTORY_ITEMS} more (order_id {order_id} shows all)"
+    return "items: " + text
 
 
 def history_detail(conn: sqlite3.Connection, order_id: int) -> str:
@@ -372,15 +399,8 @@ def history_detail(conn: sqlite3.Connection, order_id: int) -> str:
     if total is not None:
         head += f", To Pay {rupees(total)}"
     out = [head]
-    items = conn.execute("SELECT * FROM order_items WHERE order_id=? ORDER BY id", (order_id,)).fetchall()
-    for it in items:
-        owners = ", ".join(name_of(conn, r[0]) for r in conn.execute(
-            "SELECT user_id FROM order_item_owners WHERE order_item_id=? ORDER BY user_id", (it["id"],)))
-        variant = f" {it['variant']}" if it["variant"] else ""
-        out.append(f"- {short_name(it['name'])}{variant} x{it['qty']}, {owners}: {rupees(it['line_price_paise'])}")
-    if not items:  # never placed: show what the proposal covered
-        for l in proposal_lines(conn, order_id):
-            out.append(f"- {_label(l, l['qty_at_proposal'])}, {owner_names(conn, l['line_id'])}")
+    for label, owners, price in _order_items(conn, order_id):  # never placed: what the proposal covered, no price
+        out.append(f"- {label}, {owners}" + (f": {rupees(price)}" if price is not None else ""))
     owes = owes_text(conn, order_id)
     if owes:
         out.append(owes)

@@ -83,10 +83,21 @@ SCHEMAS = [
     _fn("track_order", "Live delivery status (ETA) of a placed order. Read-only. Defaults to the most recent "
         "placed order. Use for 'where is my order'.",
         {"order_id": {"type": "integer", "description": "The bot's order #id. Omit for the latest placed order."}}, []),
-    _fn("order_history", "Recent orders (id, date, who ordered, total, status), newest first. Read-only. "
-        "Use for 'what did we order last week'.",
-        {"count": {"type": "integer", "description": "How many orders (1-10, default 5)."}}, []),
+    _fn("order_history", "Past orders, read-only. By default the recent orders (id, date, who ordered, total, "
+        "status), newest first. items=true adds each order's items and who each was for: use it for 'who ordered "
+        "what today' or 'when did we last buy eggs'. order_id gives one order in full (items, owners, prices, who "
+        "owes whom): use it for 'show the last order'.",
+        {"count": {"type": "integer", "description": "How many orders (1-10, default 5)."},
+         "items": {"type": "boolean", "description": "Include each order's items and owners."},
+         "order_id": {"type": "integer", "description": "The bot's order #id, for that one order in full."}}, []),
+    _fn("out_of_scope", "Call when the message is not about this household's groceries, orders, delivery, "
+        "members or money split, nor a short food question that leads to shopping (e.g. coding, general "
+        "knowledge, essays, roleplay). The bot sends a fixed reply itself. Ends your turn: write no reply "
+        "and call no other tool.",
+        {"topic": {"type": "string", "description": "A few words naming the topic, for the log."}}, []),
 ]
+
+OUT_OF_SCOPE_REPLY = "I only handle this household's groceries and Swiggy orders. Send /help to see what I can do."
 
 
 class Toolbox:
@@ -100,9 +111,10 @@ class Toolbox:
         self.actions: list[str] = []  # one-line summaries of successful changes, for chat_memory
         self.ended: str | None = None  # set when a tool posts its own message (an order card or scope question): the loop then stops, with no model reply
         self.ended_message_id: int | None = None  # the Telegram id of the message that ended the turn
-        self.outcome = "replied"  # "proposed" once an order card / scope question ended the turn
+        self.outcome = "replied"  # "proposed" / "out_of_scope" once a tool's own message ended the turn
         self.told: dict[int, list[str]] = {}  # owner id -> what someone else did to their lines this turn
         self.asked = 0  # variant questions sent this turn
+        self.ran = 0  # tool calls made this turn, valid or not
         self._products = 0
         self.searches: list[list[Ref]] = []  # every ref of each search this turn, in Swiggy's order
         self._tools = {"search_catalog": self.search_catalog, "go_to_items": self.go_to_items,
@@ -111,7 +123,8 @@ class Toolbox:
                        "propose_order": self.propose_order,
                        "update_queue_item": self.update_queue_item,
                        "remove_from_queue": self.remove_from_queue, "list_queue": self.list_queue,
-                       "track_order": self.track_order, "order_history": self.order_history}
+                       "track_order": self.track_order, "order_history": self.order_history,
+                       "out_of_scope": self.out_of_scope}
 
     def mentions(self) -> list[Mention]:
         """One mention per affected owner, naming them so they are notified. Decided here, not by the model."""
@@ -135,6 +148,7 @@ class Toolbox:
         """Execute one call. Rule violations come back as text for the model; never raised.
         LoggedOut is deliberately not caught: the handler parks the whole message."""
         tool = self._tools.get(name)
+        self.ran += 1
         if not tool:
             return f"error: no tool named {name}"
         try:
@@ -327,7 +341,26 @@ class Toolbox:
         return await orders.track(self.conn, self.swiggy, self.address_id, order_id)
 
     async def order_history(self, args: dict) -> str:
-        count = args.get("count", 5)
+        order_id = args.get("order_id")
+        if order_id is not None:
+            if isinstance(order_id, bool) or not isinstance(order_id, int):
+                raise QueueError("order_id must be a whole number")
+            return orders.history_detail(self.conn, order_id)  # an unknown id raises OrderError -> "error: ..."
+        count, items = args.get("count", 5), args.get("items", False)
         if isinstance(count, bool) or not isinstance(count, int):
             raise QueueError("count must be a whole number")
-        return orders.history_list(self.conn, max(1, min(count, orders.HISTORY_LIMIT)))
+        if not isinstance(items, bool):
+            raise QueueError("items must be true or false")
+        return orders.history_list(self.conn, max(1, min(count, orders.HISTORY_LIMIT)), items=items)
+
+    async def out_of_scope(self, args: dict) -> str:
+        """Off-topic: the bot posts a fixed reply from code, never model text, and the turn ends."""
+        if self.ran > 1:  # other tools already ran: the message was partly in scope, so a blanket refusal is wrong
+            raise QueueError("other tools already ran this turn, so this message is in scope: finish it and reply "
+                             "normally, briefly saying you can't help with the off-topic part")
+        topic = " ".join(str(args.get("topic") or "").split())[:60]
+        self.ended_message_id = await self.outbox.send(self.chat_id, OUT_OF_SCOPE_REPLY, reply_to=self.reply_to)
+        self.ended = OUT_OF_SCOPE_REPLY
+        self.outcome = "out_of_scope"
+        self.actions.append(f"declined an off-topic request from {self.user_name}" + (f" ({topic})" if topic else ""))
+        return "Reply sent; the turn ends here."
