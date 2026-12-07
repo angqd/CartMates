@@ -46,13 +46,20 @@ def _page(options: list[dict], page: int) -> int:
     return page if 0 <= page < page_count(options) else 0
 
 
+VARIANT_HINT = "Tap a number below to pick it."
+
+
 def variant_text(question: str, options: list[dict], page: int = 0) -> str:
-    """The question, then one page of options numbered over the whole list, then "Page 2 of 3" if there are more."""
+    """The question, a fixed hint, one page of options numbered over the whole list, then "Showing 6-10 of 12" if there are several pages."""
     page = _page(options, page)
     first = page * PAGE_SIZE
-    text = f"{question}\n\n{option_lines(options[first:first + PAGE_SIZE], rupees, first + 1)}"
-    pages = page_count(options)
-    return f"{text}\n\nPage {page + 1} of {pages}" if pages > 1 else text
+    shown = options[first:first + PAGE_SIZE]
+    text = f"{question}\n{VARIANT_HINT}\n\n{option_lines(shown, rupees, first + 1)}"
+    if page_count(options) == 1:
+        return text
+    last = first + len(shown)
+    span = f"{last}" if len(shown) == 1 else f"{first + 1}-{last}"
+    return f"{text}\n\nShowing {span} of {len(options)}"
 
 
 def variant_buttons(pending_id: int, options: list[dict], page: int = 0) -> list[list[tuple[str, str]]]:

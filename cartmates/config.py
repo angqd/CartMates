@@ -26,6 +26,7 @@ class Config:
     trace_max_chars: int = 8000
     master_key: str | None = None      # Fernet key that encrypts per-household secrets
     lane_idle_s: float = 1800.0        # a household's lane stops after this long with nothing to do
+    alert_chat_id: int | None = None   # the owner's Telegram chat: gets user reports (F1); unset = no ping
 
     @property
     def db_path(self) -> Path:
@@ -83,4 +84,5 @@ def load_config() -> Config:
         trace_max_chars=int(os.environ.get("CARTMATES_TRACE_MAX_CHARS") or 8000),
         master_key=_optional("CARTMATES_MASTER_KEY"),
         lane_idle_s=float(os.environ.get("LANE_IDLE_S") or 1800),
+        alert_chat_id=_optional_int("ALERT_CHAT_ID"),
     )

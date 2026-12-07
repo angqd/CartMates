@@ -116,7 +116,7 @@ One turn handles every item; asking a question does not end it.
    (the old apology only when nothing was done).
 5. If the model ends with no text, code builds the reply from the actions: "Done: added #1 …; added #2 …. Pick an
    option above." (or just "Pick an option above." when only questions were asked). An empty message is never sent.
-6. The log outcome is `asked` when the turn only asked questions, `replied` otherwise (`proposed`, `too_long` and
+6. The log outcome is `asked` when the turn only asked questions, `out_of_scope` when the `out_of_scope` tool sent the fixed off-topic reply, `replied` otherwise (`proposed`, `too_long` and
    `llm_down` as before). Each question is an `asked <name> "<question>" (question #N)` action line in `chat_memory`.
 7. A question that fails to send raises as in B1: the earlier adds and earlier questions stay, and the "Done so far"
    reply lists them; the failed question leaves no pending row.

@@ -13,7 +13,7 @@ def _tables(conn):
 
 def test_registry_migration_creates_tables_and_is_idempotent():
     conn = connect(":memory:")
-    assert migrate(conn, REGISTRY_MIGRATIONS_DIR) == ["001_registry"]
+    assert migrate(conn, REGISTRY_MIGRATIONS_DIR) == ["001_registry", "002_reports"]
     assert {"households", "chats", "invites", "login_links"} <= _tables(conn)
     assert migrate(conn, REGISTRY_MIGRATIONS_DIR) == []
 

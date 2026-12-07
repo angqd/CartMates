@@ -106,7 +106,7 @@ def test_buttons_stay_within_button_max(env):
 
 
 def test_address_is_in_help(env):
-    assert "/address - switch the delivery address" in run(env.say("/help"))
+    assert "/address – change the delivery address" in run(env.say("/help"))
 
 
 # ---- the tap ----

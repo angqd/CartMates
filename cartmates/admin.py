@@ -1,14 +1,17 @@
 """Host commands, run next to the live bot (the registry and household files are in WAL mode).
 
     python -m cartmates.admin add-household <chat_id>
+    python -m cartmates.admin reports [--open]
+    python -m cartmates.admin close-report <id> [note]
 
 M11 adds `invite` and `usage` as further subcommands."""
 import argparse
+import json
 import os
 import sys
 from datetime import datetime, timezone
 
-from cartmates import registry
+from cartmates import registry, reports
 from cartmates.config import Config, load_config
 from cartmates.store import db
 from cartmates.switch import DONE_KEY
@@ -50,11 +53,26 @@ def add_household(config: Config, chat_id: int) -> int:
         reg.close()
 
 
+def format_report(r) -> str:
+    """One report as a block: header line, the text, the turn refs (turn_id/trace_id) to look up in Phoenix."""
+    refs = ", ".join(f"{t.get('turn_id') or '-'}/{t.get('trace_id') or '-'}" for t in json.loads(r["turn_refs"]))
+    head = f"R{r['id']}  {r['ts']}  household {r['household_id']}  {r['user_name']} ({r['user_id']})  {r['status']}"
+    lines = [head, f"  {r['text']}", f"  turns: {refs or '-'}"]
+    if r["note"]:
+        lines.append(f"  note: {r['note']}")
+    return "\n".join(lines)
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog="python -m cartmates.admin", description="CartMates host commands")
     commands = parser.add_subparsers(dest="command", required=True)
     add = commands.add_parser("add-household", help="create a household for a Telegram group")
     add.add_argument("chat_id", type=int, help="the group's chat id (negative), from the bot's not-set-up reply")
+    listing = commands.add_parser("reports", help="list user reports (/report and the report_issue tool)")
+    listing.add_argument("--open", action="store_true", help="only the open ones")
+    closing = commands.add_parser("close-report", help="close a user report")
+    closing.add_argument("id", help="the report id, e.g. 7 or R7")
+    closing.add_argument("note", nargs="*", help="an optional note")
     args = parser.parse_args(argv)
 
     if args.command == "add-household":
@@ -64,6 +82,29 @@ def main(argv: list[str] | None = None) -> int:
             print(f"refused: {e}", file=sys.stderr)
             return 1
         print(hid)
+        return 0
+    if args.command == "reports":
+        reg = registry.open(load_config().registry_path)
+        try:
+            rows = reports.listed(reg, open_only=args.open)
+        finally:
+            reg.close()
+        print("\n\n".join(format_report(r) for r in rows) if rows else "no reports")
+        return 0
+    if args.command == "close-report":
+        raw = args.id.upper().removeprefix("R")
+        if not raw.isdigit():
+            print(f"refused: {args.id} is not a report id", file=sys.stderr)
+            return 1
+        reg = registry.open(load_config().registry_path)
+        try:
+            done = reports.close(reg, int(raw), " ".join(args.note) or None)
+        finally:
+            reg.close()
+        if not done:
+            print(f"refused: no report R{raw}", file=sys.stderr)
+            return 1
+        print(f"closed R{raw}")
         return 0
     return 2
 

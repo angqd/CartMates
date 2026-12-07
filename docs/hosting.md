@@ -146,7 +146,7 @@ Two layers, because a check on the server can't report the server itself being d
 - The watchdog also appends `<time> up|down [reason]` to `data/metrics/uptime.log` every run: the source for an
   uptime %. Its own log is `/var/log/cartmates-watchdog.log` (only events, not every run).
 - `ALERT_CHAT_ID` is your Telegram user id. Send the bot a private message first (Telegram doesn't let bots
-  message people who never wrote to them), then add `ALERT_CHAT_ID=<id>` to `data/.env`. The bot ignores it.
+  message people who never wrote to them), then add `ALERT_CHAT_ID=<id>` to `data/.env`. The bot also sends user reports (`/report`) there.
 - Not covered: the bot process running but stuck. Users will notice first.
 - Test a Telegram alert without touching the bot:
   `WATCHDOG_CONTAINER=nope WATCHDOG_STATE_DIR=/tmp/wd WATCHDOG_UPTIME_LOG=/tmp/wd/up.log scripts/watchdog.sh` twice

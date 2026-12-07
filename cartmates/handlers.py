@@ -6,7 +6,7 @@ from contextlib import nullcontext
 from dataclasses import asdict
 from datetime import datetime, timedelta, timezone
 
-from cartmates import observe
+from cartmates import observe, reports
 from cartmates.agent import memory
 from cartmates.agent.llm import LLM
 from telegram.error import NetworkError
@@ -41,8 +41,36 @@ COMMANDS = [
     ("login", "log in to Swiggy", True),
     ("logout", "log this group out of Swiggy", True),
     ("resolve", "<id> placed|failed, clear an unknown order", False),
+    ("report", "tell us something went wrong", True),
 ]
-HIDDEN_LINE = "Also: /track, /history, /resolve"
+# /help, and the guide a new household gets once on its first message (HP1). Owner-approved wording: change it
+# only with the owner. {bot} is the bot's @username. Every command in COMMANDS appears in it (a test checks).
+GUIDE = """\
+Hi, I'm CartMates. I keep this group's shared grocery list and order it from Swiggy Instamart.
+
+I only see messages that @mention me or reply to one of my messages. I don't read the rest of the chat.
+
+Talk to me in plain words:
+• @{bot} add 2 amul taaza for me and Rohan
+• @{bot} make the milk 3, drop the curd
+• @{bot} what coffee is there?
+When there's a choice, I show the options with number buttons.
+
+Ordering: /order orders everything, or just your items. You pay by UPI or cash on the bill, and I post what each \
+person owes whoever paid.
+
+Commands
+/list – the shared list
+/order – order now
+/status – Swiggy login and delivery address
+/address – change the delivery address
+/login, /logout – this group's Swiggy account
+/report – tell us something went wrong
+More: /track, /history, /resolve
+
+To start, one person sends /login. After logging in, you'll pick the delivery address."""
+GUIDE_KEY = "guide_sent"  # kv: set once the guide went out (or, by migration 012, for households that existed)
+DEFAULT_BOT_NAME = "CartMatesBot"  # only when no username is known (tests built without one)
 REMOVED = {
     "add": 'Just @mention me in plain words, e.g. "add 2 milk".',
     "remove": 'Just @mention me in plain words, e.g. "remove the eggs".',
@@ -96,7 +124,9 @@ class Handlers:
                  llm: LLM | None = None,
                  free_delivery_min: int = 199, llm_missing: str = "OPENAI_API_KEY",
                  price_tolerance: float = 0.05, upi_app: str = "gpay://upi/",
-                 checkout_timeout_s: float = 45.0):
+                 checkout_timeout_s: float = 45.0, *, bot_username: str | None = None,
+                 onboarding: bool = False, reg: sqlite3.Connection | None = None,
+                 household_id: int | None = None, alert_chat_id: int | None = None):
         self.conn = conn
         self.outbox = outbox
         self.group = group_mod.wrap(group)  # the live id is self.group_id
@@ -108,6 +138,12 @@ class Handlers:
         self.executor = OrderExecutor(conn, outbox, swiggy, price_tolerance,
                                        upi_app=upi_app, checkout_timeout_s=checkout_timeout_s) if swiggy else None
         self.resubmit = None  # set to lane.submit once the lane exists
+        self.bot_username = bot_username or DEFAULT_BOT_NAME
+        self.onboarding = onboarding  # send the guide on a household's first message (HP1); on in the real bot
+        # Reports (F1) go to the registry; a GroupChat already knows it and the household id.
+        self.reg = reg if reg is not None else getattr(self.group, "reg", None)
+        self.household_id = household_id if household_id is not None else getattr(self.group, "household_id", None)
+        self.alert_chat_id = alert_chat_id
         self._replaying: set[int] = set()  # message ids already logged before they were parked
 
     def _address(self) -> str | None:
@@ -133,7 +169,11 @@ class Handlers:
             await self._on_tap(event)
             return
         paste = _looks_like_paste(event.text)
-        self._record(event, redact=paste)
+        if not paste and self.onboarding and not self._guide_sent():
+            if not await self._first_message(event):
+                return
+        else:
+            self._record(event, redact=paste)
         turn = self.swiggy.turn() if self.swiggy else nullcontext()
         async with turn:
             try:
@@ -169,6 +209,30 @@ class Handlers:
                 text = UNAVAILABLE
         if text:  # the agent sends its own reply
             await self.outbox.send(event.chat_id, text, reply_to=event.message_id)
+
+    # ---- the guide (HP1) ----
+
+    def _guide_sent(self) -> bool:
+        return self.conn.execute("SELECT 1 FROM kv WHERE key=?", (GUIDE_KEY,)).fetchone() is not None
+
+    def guide(self) -> str:
+        return GUIDE.format(bot=self.bot_username)
+
+    def _logged_in(self) -> bool:
+        return bool(self.auth and self.auth.logged_in())
+
+    async def _first_message(self, event: Message) -> bool:
+        """The household's first message: record it and mark the guide sent together, then send the guide as
+        the reply. True when the message should still be handled: not for /help (the guide is its answer), and
+        not while logged out of Swiggy (the guide ends with /login), except /login itself."""
+        with db.transaction(self.conn):
+            self._record(event)
+            self.conn.execute("INSERT OR IGNORE INTO kv (key, value) VALUES (?, ?)", (GUIDE_KEY, _now()))
+        log.info("first message from this household: sending the guide")
+        await self.outbox.send(event.chat_id, self.guide(), reply_to=event.message_id)
+        if event.is_command and event.command == "help":
+            return False
+        return self._logged_in() or (event.is_command and event.command == "login")
 
     def _version(self) -> str | None:
         row = self.conn.execute("SELECT value FROM kv WHERE key='queue_version'").fetchone()
@@ -220,16 +284,13 @@ class Handlers:
                 return await self._address_cmd(event)
             case "track":
                 return await self._track(event)
+            case "report":
+                return (await self.report(event.chat_id, event.user_id, event.display_name, event.args))[1]
             case _:
                 return f"I don't know /{event.command} yet. Try /help."
 
     def _help(self) -> str:
-        lines = ["I keep your household's grocery queue and order it from Swiggy Instamart. "
-                 "Just @mention me in plain words, e.g. \"2 amul taaza for me and rohan\", "
-                 "\"make the milk 3\", \"drop the curd\", \"where is my order?\".", "", "Commands:"]
-        lines += [f"/{name} - {desc}" for name, desc in menu_commands()]
-        lines += ["", HIDDEN_LINE]
-        return "\n".join(lines)
+        return self.guide()
 
     # ---- the agent ----
 
@@ -240,7 +301,8 @@ class Handlers:
             return f"The assistant isn't configured ({self.llm_missing})."
         try:
             await run_turn(conn=self.conn, llm=self.llm, swiggy=self.swiggy,
-                           outbox=self.outbox, event=event, text=text, free_delivery_min=self.free_delivery_min)
+                           outbox=self.outbox, event=event, text=text, free_delivery_min=self.free_delivery_min,
+                           report=self.report)
         except NetworkError as e:  # run_turn only lets this out when nothing was changed
             log.warning("agent turn failed on the network, nothing changed: %s", e)
             await self._say_quietly(event, NETWORK_NOTHING_CHANGED)
@@ -258,6 +320,31 @@ class Handlers:
             await self.outbox.send(event.chat_id, text, reply_to=event.message_id)
         except Exception as e:
             log.warning("could not send the failure reply (%s: %s)", type(e).__name__, e)
+
+    # ---- reports (F1): /report and the report_issue tool ----
+
+    async def report(self, chat_id: int, user_id: int, user_name: str, text: str) -> tuple[int | None, str]:
+        """Store a report in the registry with the household's last turns, ping ALERT_CHAT_ID, and return
+        (its id or None, the reply). No LLM call, so /report works when the agent doesn't. The text is never
+        logged or put in a span here."""
+        text = reports.clean(text)
+        if not text:
+            return None, reports.EMPTY
+        if self.reg is None or self.household_id is None:
+            return None, "Reports aren't set up here."
+        report_id = reports.submit(self.reg, household_id=self.household_id, chat_id=chat_id, user_id=user_id,
+                                   user_name=user_name, text=text, turn_refs=reports.last_turns(self.conn))
+        if report_id is None:
+            return None, reports.TOO_MANY
+        log.info("report R%d filed by user %s", report_id, user_id)
+        if self.alert_chat_id is not None:
+            try:  # the report is stored either way
+                await self.outbox.send(self.alert_chat_id, reports.ALERT.format(
+                    id=report_id, household_id=self.household_id, user_name=user_name, text=text),
+                    follow_migration=False)
+            except Exception as e:
+                log.warning("could not send report R%d to ALERT_CHAT_ID (%s)", report_id, type(e).__name__)
+        return report_id, reports.LOGGED.format(id=report_id)
 
     # ---- buttons: plain code, no model ----
 

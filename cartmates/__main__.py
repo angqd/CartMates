@@ -57,9 +57,9 @@ def master_key_missing(config: Config) -> bool:
     return False
 
 
-def handlers_factory(config: Config, outbox: TelegramOutbox):
+def handlers_factory(config: Config, outbox: TelegramOutbox, bot_username: str | None = None):
     """How the router builds one household's Handlers: its own connection, Swiggy login and client, and the
-    shared LLM."""
+    shared LLM. The guide (HP1) is on, and reports (F1) go to the registry the GroupChat reads."""
     llm, missing = None, "OPENAI_API_KEY"
     if config.openai_api_key and config.agent_model:
         llm = OpenAILLM(config.openai_api_key, config.agent_model, config.agent_reasoning_effort)
@@ -73,7 +73,8 @@ def handlers_factory(config: Config, outbox: TelegramOutbox):
         log.info("household %s: swiggy auth: %s", household_id, auth.sync_state())  # local only, no Swiggy call
         return Handlers(conn, outbox, group, auth, SwiggyClient(auth, config.swiggy_mcp_url, conn=conn),
                         llm, config.free_delivery_min, missing, config.price_tolerance,
-                        config.upi_app, config.checkout_timeout_s)
+                        config.upi_app, config.checkout_timeout_s, bot_username=bot_username,
+                        onboarding=True, alert_chat_id=config.alert_chat_id)
     return make
 
 
@@ -97,7 +98,7 @@ async def run(config: Config, reg: sqlite3.Connection, recovered: dict[int, Reco
         # The Telegram "/" menu comes from the same list as /help, so the two never drift.
         await app.bot.set_my_commands([BotCommand(name, desc) for name, desc in menu_commands()])
         outbox = TelegramOutbox(app.bot, lambda old, new: router.migrate(old, new))
-        router = LaneRouter(reg, outbox, handlers_factory(config, outbox), household_opener(config.household_db),
+        router = LaneRouter(reg, outbox, handlers_factory(config, outbox, me.username), household_opener(config.household_db),
                             idle_s=config.lane_idle_s)
         TelegramAdapter(router, me.id, me.username).register(app)
         router.start()
