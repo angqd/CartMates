@@ -46,29 +46,35 @@ COMMANDS = [
 # /help, and the guide a new household gets once on its first message (HP1). Owner-approved wording: change it
 # only with the owner. {bot} is the bot's @username. Every command in COMMANDS appears in it (a test checks).
 GUIDE = """\
-Hi, I'm CartMates. I keep this group's shared grocery list and order it from Swiggy Instamart.
+Hi, I'm CartMates. I manage this group's shared grocery list and order it from Swiggy Instamart.
+
+How it works
+• Add things to the list as soon as you think of them, whether you need them today or next week.
+• Order whenever you're ready. You can order just your own items, or everything the house has added too.
+• Waiting means one delivery can cover the whole house. When the list reaches free delivery, I'll say so.
+• Whoever places the order pays for it, by UPI or cash on delivery. I then post what each person owes them.
+
+To start: only one person needs to /login, using a Swiggy account that has the house's address saved. After \
+that, I handle the rest for everyone. You'll pick the delivery address once.
 
 I only see messages that @mention me or reply to one of my messages. I don't read the rest of the chat.
 
 Talk to me in plain words:
 • @{bot} add 2 amul taaza for me and Rohan
+• @{bot} we're low on rice, add 5 kg for later
 • @{bot} make the milk 3, drop the curd
 • @{bot} what coffee is there?
-When there's a choice, I show the options with number buttons.
-
-Ordering: /order orders everything, or just your items. You pay by UPI or cash on the bill, and I post what each \
-person owes whoever paid.
+When there's a choice, I show numbered options. Tap a number to pick.
 
 Commands
 /list – the shared list
-/order – order now
+/order – order now (just yours or the whole list)
 /status – Swiggy login and delivery address
 /address – change the delivery address
 /login, /logout – this group's Swiggy account
 /report – tell us something went wrong
-More: /track, /history, /resolve
-
-To start, one person sends /login. After logging in, you'll pick the delivery address."""
+/api-stats – this group's AI usage and cost
+More: /track, /history, /resolve"""
 GUIDE_KEY = "guide_sent"  # kv: set once the guide went out (or, by migration 012, for households that existed)
 DEFAULT_BOT_NAME = "CartMatesBot"  # only when no username is known (tests built without one)
 REMOVED = {
