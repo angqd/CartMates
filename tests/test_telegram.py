@@ -185,7 +185,7 @@ def test_help_is_the_guide_and_names_every_command(conn):
     out = run_updates(conn, [make_update("/help", entities=cmd("/help"))])
     text = out.sent[0].text
     assert text == GUIDE.format(bot="CartMatesBot")
-    named = set(re.findall(r"/([a-z]+)\b", text))
+    named = set(re.findall(r"/([a-z_]+)\b", text))
     assert {name for name, _, _ in COMMANDS} - {"help"} <= named  # every command, shown or hidden, is in it
     assert not re.search(r"/(add|remove|search)\b", text)
 

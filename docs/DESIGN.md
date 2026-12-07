@@ -681,7 +681,7 @@ Decided: the old prototype (`app/`, `scripts/`, `tests/`, `setup.sh`) moves to `
 | M7 (built, not yet verified live) | Tracing: OpenTelemetry spans (lane → agent turn → LLM round → tool → Swiggy call; executor steps), exported over OTLP to Arize Phoenix as a second compose service | One trace shows a whole order from the message to the confirmed checkout; no tokens or auth codes in spans |
 | v2 | Multi-household (section 17, milestones M8-M12) | Two households run side by side without crossing (17.8) |
 | v3 | Deploy to a VPS | Same image and volume; only the hosting changes |
-| v2 (M10) | `/api-stats` command (see 15.2) | Any member sees today's, the week's and all-time tokens and estimated cost for their group, with no LLM call |
+| v2 (M10) | `/api_stats` command (see 15.2) | Any member sees today's, the week's and all-time tokens and estimated cost for their group, with no LLM call |
 | later | Long-term notes memory (see 15.1) | "Shounak is vegetarian" said once still shapes picks a week later; notes are listed and removable |
 
 ### 15.1 Later: long-term notes memory
@@ -724,7 +724,7 @@ in tables with transactions. Notes are only for facts that nothing executes on.
 - **LLM cost:** gated messages only, plus a cap of 6 tool calls per turn.
 
 
-### 15.2 Later: `/api-stats`
+### 15.2 Later: `/api_stats`
 
 Moved into v2 on 2026-11-23: it's built in M10, next to the usage table the token budget needs (17.2, 17.8).
 Each household sees only its own numbers. Target output, a plain command with no LLM call:
@@ -746,11 +746,24 @@ Swiggy     96 calls · avg 0.6 s · 0 errors
 Who        Angad 58% · Shounak 42% of tokens
 ```
 
-- Cost comes from per-model prices in `.env` (`LLM_PRICE_IN`, `LLM_PRICE_OUT` per 1M tokens, and a USD to INR rate),
-  never hard-coded. It is an estimate; the OpenAI bill is the real number.
-- The Swiggy line comes from `swiggy_calls` (migration 011).
-- The "Who" line is a per-person share; decide when building whether it stays.
-- Maybe `/api-stats turn`: the last turn round by round, for prompt work.
+Built in M10 (`cartmates/stats.py`), as decided on 2026-12-07:
+- **The name is `/api_stats`.** Telegram command names allow only a-z, 0-9 and `_`, so `set_my_commands` would
+  refuse `api-stats`, and Telegram clients end a typed command at the hyphen.
+- **Cost** comes from the server's `.env` (an admin setting, never hard-coded, never mentioned to users):
+  `LLM_PRICE_IN`, `LLM_PRICE_CACHED_IN` (optional; unset prices cached input as input) and `LLM_PRICE_OUT`, in USD
+  per 1M tokens, and `USD_INR` (default 88). Cost = (input − cached)·in + cached·cached_in + output·out; output
+  already includes reasoning. With `LLM_PRICE_IN` or `LLM_PRICE_OUT` unset, the ₹ parts are left out and the per-order
+  line shows tokens instead. It is an estimate; the OpenAI bill is the real number.
+- **Periods:** "Today" and "7 days" (today and the 6 days before) are IST calendar days. "Since" is the first
+  `token_usage` row's IST date. The header lists every model in `token_usage`, most recently used first.
+- **Per turn and Heaviest** cover the 7 days: median tokens, mean model rounds, median duration; the heaviest turn's
+  message comes from `chat_memory` (`memory_id`) without the speaker tag or the bot's @mention, cut to 40 characters,
+  and is left out when there's no row.
+- **Per order:** all-time AI cost (or tokens) ÷ orders placed since the first usage row; no line with none placed.
+- **Tools** (top 6) cover the 7 days. **Swiggy** covers the last 7 days of `swiggy_calls`, whose days are UTC dates.
+  **Who** is each member's share of all-time tokens, top 5, whole percents. Lines with nothing to show are left out.
+- No rows at all: "No AI usage recorded yet for this group."
+- Maybe later `/api_stats turn`: the last turn round by round, for prompt work.
 
 ## 16. Tracing (M7)
 
@@ -897,10 +910,10 @@ data/
   `CARTMATES_MASTER_KEY` (Fernet, from the `cryptography` package, a new dependency) (3c).
 - `010_usage.sql` (added in M10): `token_usage`, one row per agent turn, holding the time, user, model, outcome,
   model rounds, input, cached, output and reasoning tokens, duration and the tool names called. It's written in the
-  same transaction as the turn's `chat_memory` rows (4c). The daily budget reads its sums, and `/api-stats` (15.2)
+  same transaction as the turn's `chat_memory` rows (4c). The daily budget reads its sums, and `/api_stats` (15.2)
   reads all of it.
 - `011_swiggy_calls.sql` (M10): `swiggy_calls(day, tool, calls, errors, total_ms)`, a daily counter per tool, bumped
-  by the Swiggy client after each call. It feeds the Swiggy line of `/api-stats`.
+  by the Swiggy client after each call. It feeds the Swiggy line of `/api_stats`.
 - `kv` keeps `address_id` and `address_label` (already there since 7.2). `group_id` leaves `kv` for `registry.chats`.
 
 **Connections** (2b, the "DB connections" notes in the decisions):
@@ -989,7 +1002,7 @@ chat instead". It is never used.
 | `FREE_DELIVERY_MIN`, `UPI_APP` | `.env` default; a per-household override can come later |
 | `CARTMATES_MASTER_KEY` | new, required once any household exists. Missing: the bot refuses to start with a clear error, like a bad Telegram token (decided 2026-11-14; with one household, starting logged out would only hide a config mistake). Present but unable to decrypt a household's secrets: that household is logged out and says so, and nothing else breaks. |
 | `LLM_CONCURRENCY` (4), `DAILY_TOKEN_BUDGET` (300000) | new |
-| `LLM_PRICE_IN`, `LLM_PRICE_OUT` (USD per 1M tokens), `LLM_PRICE_CACHED` (optional), `USD_INR` | new in M10, for `/api-stats` cost. Unset: no ₹ figures. |
+| `LLM_PRICE_IN`, `LLM_PRICE_OUT` (USD per 1M tokens), `LLM_PRICE_CACHED_IN` (optional), `USD_INR` (88) | new in M10, for `/api_stats` cost (15.2). Unset: no ₹ figures. |
 
 ### 17.7 Observability
 
@@ -1010,7 +1023,7 @@ Each milestone keeps every existing test passing, and the flat's CartMates group
 |---|---|---|
 | **M8** Registry, silo files, switch | `registry.db` schema (all four tables; `invites` and `login_links` stay empty until M11); `households/<id>.db`; migration 008; secrets encryption; the boot pass; the switch in 17.3. The group id moves from `kv` to `registry.chats`, including the supergroup remap (pulled forward from M9, since `TELEGRAM_GROUP_ID` leaves `.env`). The `SWIGGY_ADDRESS_ID` fallback goes. Still one lane, now found through the registry. | `test_switch.py` and `test_registry.py`: a v1 fixture DB migrates to the expected registry rows and file; running it twice changes nothing; a crash after each step (injected) then a rerun gives the same result; no plaintext token file is left; the backup exists. A household with a corrupt file is `broken` and a second household still boots. A wrong master key leaves that household logged out. With no v1 file, boot creates an empty registry. Manual: the switch run on a copy of the group's `cartmates.db` first, then for real, and the group used normally afterwards. |
 | **M9** LaneRouter | `LaneRouter`, one `Handlers` per household, idle stop, running-lanes-only ticker, unknown-chat reply, private-chat refusal, broken-household reply, `hh-<id>` in spans and logs, `cartmates.admin add-household`. Details in 17.8.1. | `test_households.py`, two households in one process with the fakes: messages interleaved A, B, A, B add lines only to their own file; each turn's handler holds only its own connection (the test wraps `db.connect` and checks); a slow turn in A (blocked fake LLM) doesn't delay B; order inside A stays FIFO; an idle lane stops and restarts on the next message with its data intact; an unknown group gets the reply with its chat id on every message and the scripted LLM gets no call; a private chat gets the refusal; a broken household's group gets its reply and other households still work; a supergroup upgrade in A keeps A's household id; `add-household` makes a household the running bot serves without a restart. `tests/test_no_await_in_transaction.py` (added 2026-11-24) scans the source and fails on any `await`, `async with` or `async for` inside `db.transaction`. |
-| **M10** Shared limits and usage stats | LLM semaphore; migrations 010-011 (usage per turn, Swiggy call counter); `llm.py` also reads cached and reasoning tokens; the token budget; `/api-stats` with the output in 15.2, and cost from `.env` prices | With `LLM_CONCURRENCY=2` and four households, at most two fake model calls run at once. Over budget: free text gets the limit reply, `/order` and Confirm still go through; usage rows commit with the turn, and a turn that fails before commit adds none. `/api-stats` with fake usage rows: the totals, cached share, median per turn, heaviest turn and cost per placed order match hand-computed numbers; it makes no LLM call; household A's stats never include B's rows; with no prices set, the ₹ figures are left out rather than shown as ₹0. |
+| **M10** Shared limits and usage stats | LLM semaphore; migrations 010-011 (usage per turn, Swiggy call counter); `llm.py` also reads cached and reasoning tokens; the token budget; `/api_stats` with the output in 15.2, and cost from `.env` prices | With `LLM_CONCURRENCY=2` and four households, at most two fake model calls run at once. Over budget: free text gets the limit reply, `/order` and Confirm still go through; usage rows commit with the turn, and a turn that fails before commit adds none. `/api_stats` with fake usage rows: the totals, cached share, median per turn, heaviest turn and cost per placed order match hand-computed numbers; it makes no LLM call; household A's stats never include B's rows; with no prices set, the ₹ figures are left out rather than shown as ₹0. |
 | **M11** Onboarding and private login | `cartmates.admin invite` and `usage`; `/setup`; private-chat login with `login_links`; replace-login confirmation; setup address step; `my_chat_member` handling; `/forget`; 30-day deletion. A household file that `/setup` creates gets `kv.v1_switch_done`, so the switch (17.3) never treats it as the v1 file. | End to end with fakes: invite → `/setup` → private login → address → "Ready" → first add. A used, expired or made-up code is refused. No group message ever contains the Swiggy authorize URL. A login paste in the group is refused and not used. Replacing a login needs a confirm tap. Removing the bot makes the household `inactive`; at day 30 (injected clock) the file is gone, the row is `deleted`, and a new household gets a new id. |
 | **M12** Live check with two households | The flat's CartMates group (household 1) and a test group (household 2, onboarded with an invite), each logged in to its own Swiggy account (the test group uses a second account of the host's) | Checklist: both groups add and list at the same time without crossing; a COD order placed in the test group and cancelled straight away in the Swiggy app; both groups `/order` at the same moment and each card shows only its own items; Phoenix shows `hh-1` and `hh-2` sessions; `cartmates.admin usage` matches the turns. |
 

@@ -6,7 +6,7 @@ from contextlib import nullcontext
 from dataclasses import asdict
 from datetime import datetime, timedelta, timezone
 
-from cartmates import observe, reports
+from cartmates import observe, reports, stats
 from cartmates.agent import memory
 from cartmates.agent.llm import LLM
 from telegram.error import NetworkError
@@ -42,6 +42,7 @@ COMMANDS = [
     ("logout", "log this group out of Swiggy", True),
     ("resolve", "<id> placed|failed, clear an unknown order", False),
     ("report", "tell us something went wrong", True),
+    ("api_stats", "this group's AI usage and cost", True),  # Telegram command names allow only a-z, 0-9 and _
 ]
 # /help, and the guide a new household gets once on its first message (HP1). Owner-approved wording: change it
 # only with the owner. {bot} is the bot's @username. Every command in COMMANDS appears in it (a test checks).
@@ -73,7 +74,7 @@ Commands
 /address – change the delivery address
 /login, /logout – this group's Swiggy account
 /report – tell us something went wrong
-/api-stats – this group's AI usage and cost
+/api_stats – this group's AI usage and cost
 More: /track, /history, /resolve"""
 GUIDE_KEY = "guide_sent"  # kv: set once the guide went out (or, by migration 012, for households that existed)
 DEFAULT_BOT_NAME = "CartMatesBot"  # only when no username is known (tests built without one)
@@ -132,7 +133,8 @@ class Handlers:
                  price_tolerance: float = 0.05, upi_app: str = "gpay://upi/",
                  checkout_timeout_s: float = 45.0, *, bot_username: str | None = None,
                  onboarding: bool = False, reg: sqlite3.Connection | None = None,
-                 household_id: int | None = None, alert_chat_id: int | None = None):
+                 household_id: int | None = None, alert_chat_id: int | None = None,
+                 prices: stats.Prices | None = None):
         self.conn = conn
         self.outbox = outbox
         self.group = group_mod.wrap(group)  # the live id is self.group_id
@@ -150,6 +152,7 @@ class Handlers:
         self.reg = reg if reg is not None else getattr(self.group, "reg", None)
         self.household_id = household_id if household_id is not None else getattr(self.group, "household_id", None)
         self.alert_chat_id = alert_chat_id
+        self.prices = prices or stats.Prices()  # /api_stats cost; unset prices = tokens only
         self._replaying: set[int] = set()  # message ids already logged before they were parked
 
     def _address(self) -> str | None:
@@ -290,6 +293,8 @@ class Handlers:
                 return await self._address_cmd(event)
             case "track":
                 return await self._track(event)
+            case "api_stats":
+                return stats.report(self.conn, self.prices, bot_username=self.bot_username)
             case "report":
                 return (await self.report(event.chat_id, event.user_id, event.display_name, event.args))[1]
             case _:

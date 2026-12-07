@@ -27,6 +27,11 @@ class Config:
     master_key: str | None = None      # Fernet key that encrypts per-household secrets
     lane_idle_s: float = 1800.0        # a household's lane stops after this long with nothing to do
     alert_chat_id: int | None = None   # the owner's Telegram chat: gets user reports (F1); unset = no ping
+    # /api_stats cost estimates (DESIGN 15.2): USD per 1M tokens. Unset = tokens only, no ₹ figures.
+    llm_price_in: float | None = None
+    llm_price_cached_in: float | None = None  # unset = cached input priced as input
+    llm_price_out: float | None = None
+    usd_inr: float = 88.0
 
     @property
     def db_path(self) -> Path:
@@ -62,6 +67,11 @@ def _optional_int(name: str) -> int | None:
     return int(value) if value is not None else None
 
 
+def _optional_float(name: str) -> float | None:
+    value = _optional(name)
+    return float(value) if value is not None else None
+
+
 def load_config() -> Config:
     # Real environment variables win over .env (load_dotenv does not override).
     load_dotenv()
@@ -85,4 +95,8 @@ def load_config() -> Config:
         master_key=_optional("CARTMATES_MASTER_KEY"),
         lane_idle_s=float(os.environ.get("LANE_IDLE_S") or 1800),
         alert_chat_id=_optional_int("ALERT_CHAT_ID"),
+        llm_price_in=_optional_float("LLM_PRICE_IN"),
+        llm_price_cached_in=_optional_float("LLM_PRICE_CACHED_IN"),
+        llm_price_out=_optional_float("LLM_PRICE_OUT"),
+        usd_inr=float(os.environ.get("USD_INR") or 88),
     )
