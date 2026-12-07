@@ -140,21 +140,22 @@ def test_empty_report_asks_for_the_text_and_stores_nothing(house):
     assert reports.EMPTY == "Tell me what went wrong after /report, e.g. /report it added the wrong eggs."
 
 
-def test_text_is_capped_and_the_sixth_report_of_the_day_is_refused(house):
+def test_text_is_capped_and_reports_are_never_refused_for_count(house):
     h = house
 
     async def go():
         for i in range(5):
             await h.command(CHAT_A, f"/report {LONG_TEXT}")
-        await h.command(CHAT_A, "/report one more")
-        await h.command(CHAT_A, "/report from Rohan", user_id=2, name="Rohan")  # another user still can
+        await h.command(CHAT_A, "/report sixth")
+        await h.command(CHAT_A, "/report seventh")
+        await h.command(CHAT_A, "/report from Rohan", user_id=2, name="Rohan")
         await h.settle(h.a)
     run(h, go)
     rows = h.rows()
-    assert [r["user_id"] for r in rows] == [1, 1, 1, 1, 1, 2]
+    assert [r["user_id"] for r in rows] == [1] * 7 + [2]
     assert all(len(r["text"]) == 500 for r in rows[:5])
-    assert "You've sent 5 reports today; the owner has them." in h.replies(CHAT_A)
-    assert not any("one more" in s.text for s in h.outbox.sent)  # never forwarded either
+    assert len({r["id"] for r in rows}) == 8
+    assert [r["text"] for r in rows[5:7]] == ["sixth", "seventh"]
 
 
 def test_the_agent_files_a_report_with_report_issue_and_replies_with_the_id(house, spans):
