@@ -206,7 +206,7 @@ def test_usage_migrations_apply_on_an_existing_db_and_twice_is_a_no_op(tmp_path)
         conn.executescript("BEGIN;\n" + file.read_text() + "\nCOMMIT;")
         conn.execute("INSERT INTO schema_migrations VALUES (?, 'x')", (file.stem,))
     conn.execute("INSERT INTO chat_memory (ts, role, text) VALUES ('t', 'assistant', 'old reply')")
-    assert db.migrate(conn) == ["010_usage", "011_swiggy_calls"]
+    assert db.migrate(conn) == ["010_usage", "011_swiggy_calls", "012_guide_sent"]
     assert db.migrate(conn) == []
     assert conn.execute("SELECT text FROM chat_memory").fetchall()[0][0] == "old reply"
     indexes = {r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='index'")}

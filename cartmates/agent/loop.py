@@ -41,7 +41,8 @@ async def run_turn(**kwargs) -> None:
 
 
 async def _run_turn(sp, *, conn: sqlite3.Connection, llm: LLM, swiggy, outbox: Outbox,
-                   event: Message, text: str, free_delivery_min: int, now: datetime | None = None) -> None:
+                   event: Message, text: str, free_delivery_min: int, now: datetime | None = None,
+                   report=None) -> None:
     """Run the agent for one message and post the reply. Changes made by tools are already
     committed and each is also recorded as an action line; they stay even if a later round fails.
     A Swiggy LoggedOut propagates so the caller can park the message; nothing is remembered then,
@@ -49,10 +50,10 @@ async def _run_turn(sp, *, conn: sqlite3.Connection, llm: LLM, swiggy, outbox: O
     raised instead (the message and the actions are remembered, and it must not be replayed).
     Any other exception that escapes the turn is also remembered: with changes made it becomes
     TurnFailedAfterChanges (actions kept), without it the user row and a "(failed: ...)" assistant row
-    are stored and the original exception propagates."""
+    are stored and the original exception propagates. report: Handlers.report, for the report_issue tool."""
     now = now or datetime.now(timezone.utc)
     tools = Toolbox(conn, swiggy, address.current(conn), outbox, event.chat_id, event.message_id,
-                    event.user_id, event.display_name, now)
+                    event.user_id, event.display_name, now, report=report)
     replied_to = event.reply_to_message_id if event.reply_to_bot else None
     speaker = memory.speaker_label(conn, event.display_name, event.user_id, replied_to)
     context = (memory.build_snapshot(conn, event.user_id, now, free_delivery_min)

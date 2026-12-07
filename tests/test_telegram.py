@@ -5,7 +5,7 @@ from datetime import datetime
 import pytest
 from telegram import Bot, Update
 
-from cartmates.handlers import Handlers
+from cartmates.handlers import COMMANDS, GUIDE, Handlers
 from cartmates.lane import Lane
 from cartmates.store import db
 from cartmates.telegram.adapter import TelegramAdapter
@@ -181,13 +181,13 @@ def test_status_with_no_members(conn):
     assert out.sent[0].reply_to == 10
 
 
-def test_help_lists_exactly_the_menu_commands(conn):
+def test_help_is_the_guide_and_names_every_command(conn):
     out = run_updates(conn, [make_update("/help", entities=cmd("/help"))])
-    lines = out.sent[0].text.splitlines()
-    listed = [l.split(" - ")[0] for l in lines if l.startswith("/")]
-    assert listed == ["/help", "/list", "/order", "/address", "/status", "/login", "/logout"]
-    assert "Also: /track, /history, /resolve" in lines
-    assert not re.search(r"/(add|remove|search)\b", out.sent[0].text)
+    text = out.sent[0].text
+    assert text == GUIDE.format(bot="CartMatesBot")
+    named = set(re.findall(r"/([a-z]+)\b", text))
+    assert {name for name, _, _ in COMMANDS} - {"help"} <= named  # every command, shown or hidden, is in it
+    assert not re.search(r"/(add|remove|search)\b", text)
 
 
 def test_list_empty_and_with_a_line(conn):

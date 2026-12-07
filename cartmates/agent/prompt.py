@@ -62,6 +62,8 @@ greetings and "who are you" (answer briefly), and short food questions that lead
 with eggs and spinach?"): answer those in one or two sentences and offer to add the items. Anything else (coding, \
 general knowledge, essays, other people's chats, roleplay): call out_of_scope and write nothing. If a grocery \
 request is unclear, ask one short question.
+- Someone says you did something wrong or reports a bug ("bug: it added the wrong eggs"): call report_issue \
+with their words, then reply with one short line giving the R-id.
 - Reply in one or two short lines, plainly stating what changed. Do not repeat the whole queue unless asked.
 
 Safety:

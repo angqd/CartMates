@@ -95,6 +95,10 @@ SCHEMAS = [
         "knowledge, essays, roleplay). The bot sends a fixed reply itself. Ends your turn: write no reply "
         "and call no other tool.",
         {"topic": {"type": "string", "description": "A few words naming the topic, for the log."}}, []),
+    _fn("report_issue", "Use when someone says the bot did something wrong or reports a bug (e.g. 'bug: it "
+        "added the wrong eggs'). Logs it for the owner with the recent turns. Does not end your turn: after it, "
+        "reply with one short line; the result gives the report's R-id.",
+        {"text": {"type": "string", "description": "What went wrong, in the person's own words."}}, ["text"]),
 ]
 
 OUT_OF_SCOPE_REPLY = "I only handle this household's groceries and Swiggy orders. Send /help to see what I can do."
@@ -104,9 +108,10 @@ class Toolbox:
     """One per agent turn: it holds the turn's registry of searched variants."""
 
     def __init__(self, conn: sqlite3.Connection, swiggy, address_id: str | None, outbox: Outbox,
-                 chat_id: int, reply_to: int, user_id: int, user_name: str, now: datetime):
+                 chat_id: int, reply_to: int, user_id: int, user_name: str, now: datetime, report=None):
         self.conn, self.swiggy, self.address_id, self.outbox = conn, swiggy, address_id, outbox
         self.chat_id, self.reply_to, self.user_id, self.user_name, self.now = chat_id, reply_to, user_id, user_name, now
+        self.report = report  # async (chat_id, user_id, user_name, text) -> (report id or None, reply)
         self.registry: dict[str, Ref] = {}
         self.actions: list[str] = []  # one-line summaries of successful changes, for chat_memory
         self.ended: str | None = None  # set when a tool posts its own message (an order card or scope question): the loop then stops, with no model reply
@@ -124,7 +129,7 @@ class Toolbox:
                        "update_queue_item": self.update_queue_item,
                        "remove_from_queue": self.remove_from_queue, "list_queue": self.list_queue,
                        "track_order": self.track_order, "order_history": self.order_history,
-                       "out_of_scope": self.out_of_scope}
+                       "out_of_scope": self.out_of_scope, "report_issue": self.report_issue}
 
     def mentions(self) -> list[Mention]:
         """One mention per affected owner, naming them so they are notified. Decided here, not by the model."""
@@ -137,7 +142,8 @@ class Toolbox:
     async def run(self, name: str, raw_arguments: str) -> str:
         """One call inside a "tool:<name>" span."""
         with tracing.span(f"tool:{name}", tracing.TOOL, {"tool.name": name}) as sp:
-            tracing.set_text(sp, "tool.parameters", raw_arguments)
+            # A report's text stays out of spans: the message span already has the person's words.
+            tracing.set_text(sp, "tool.parameters", "[report text omitted]" if name == "report_issue" else raw_arguments)
             result = await self._run(name, raw_arguments)
             tracing.set_text(sp, "output.value", result)
             if result.startswith("error:"):
@@ -364,3 +370,12 @@ class Toolbox:
         self.outcome = "out_of_scope"
         self.actions.append(f"declined an off-topic request from {self.user_name}" + (f" ({topic})" if topic else ""))
         return "Reply sent; the turn ends here."
+
+    async def report_issue(self, args: dict) -> str:
+        """F1: store the report (registry) and ping the owner; the model then replies with one line."""
+        if self.report is None:
+            raise QueueError("reports aren't available here; tell the person to use /report")
+        report_id, reply = await self.report(self.chat_id, self.user_id, self.user_name, str(args.get("text") or ""))
+        if report_id is not None:
+            self.actions.append(f"{self.user_name} reported a problem (R{report_id})")
+        return reply
