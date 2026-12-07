@@ -15,6 +15,7 @@ from cartmates.config import Config, load_config
 from cartmates.domain.group import GroupChat
 from cartmates.handlers import Handlers, menu_commands
 from cartmates.router import LaneRouter, household_opener
+from cartmates.stats import Prices
 from cartmates.store.secrets import SecretStore
 from cartmates.switch import SwitchError, switch_from_v1
 from cartmates.swiggy.auth import SwiggyAuth
@@ -74,7 +75,7 @@ def handlers_factory(config: Config, outbox: TelegramOutbox, bot_username: str |
         return Handlers(conn, outbox, group, auth, SwiggyClient(auth, config.swiggy_mcp_url, conn=conn),
                         llm, config.free_delivery_min, missing, config.price_tolerance,
                         config.upi_app, config.checkout_timeout_s, bot_username=bot_username,
-                        onboarding=True, alert_chat_id=config.alert_chat_id)
+                        onboarding=True, alert_chat_id=config.alert_chat_id, prices=Prices.from_config(config))
     return make
 
 
