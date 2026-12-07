@@ -230,7 +230,7 @@ def test_ask_variant_sends_buttons_and_the_turn_goes_on_to_a_summary(rig):
         "this item's options in your reply. Keep going with the other items, then reply briefly about them.")
     msg, summary = f.outbox.sent
     assert summary.text == "Pick one above." and summary.buttons is None
-    assert msg.text == ("Which one?\n\n1) Farmfresh Toned Milk · 500 ml x 4 · ₹116\n"
+    assert msg.text == ("Which one?\nTap a number below to pick it.\n\n1) Farmfresh Toned Milk · 500 ml x 4 · ₹116\n"
                         "2) Meadow Oat Drink · 200 ml · ₹40") and msg.reply_to == 10
     assert msg.buttons == [[("1", "v:1:0"), ("2", "v:1:1")], [("None of these", "v:1:x")]]
     row = rig.conn.execute("SELECT * FROM pending").fetchone()
@@ -356,13 +356,13 @@ def test_ask_variant_with_two_picks_pages_the_rest_of_the_search(rig):
     f = run(go())
     (msg,) = [m for m in f.outbox.sent if m.buttons]
     # text and buttons show the same five options; the full short name is in the text
-    assert msg.text == ("Which chips?\n\n"
+    assert msg.text == ("Which chips?\nTap a number below to pick it.\n\n"
                         "1) SuperYou Chips - Pudina · 40 g · ₹31\n"
                         "2) SuperYou Chips - Sour Cream · 40 g · ₹34\n"
                         "3) SuperYou Chips - Cheese · 40 g · ₹32\n"
                         "4) SuperYou Chips - Cheese · 80 g · ₹50\n"
                         "5) SuperYou Chips - Masala · 40 g · ₹33\n\n"
-                        "Page 1 of 3")
+                        "Showing 1-5 of 12")
     assert msg.buttons == [[("1", "v:1:0"), ("2", "v:1:1"), ("3", "v:1:2"), ("4", "v:1:3"), ("5", "v:1:4")],
                            [("More ▸", "v:1:m1"), ("None of these", "v:1:x")]]
     payload = json.loads(rig.conn.execute("SELECT payload_json FROM pending").fetchone()[0])
@@ -383,10 +383,10 @@ def test_more_and_back_page_text_and_buttons_together_without_wrapping(rig):
     assert len(f.llm.sent) == 3  # no model call for More or Back
     assert [e[:2] for e in f.outbox.edited] == [(GROUP, 77)] * 4
     page2, page3, back2, stale = [e[2] for e in f.outbox.edited]
-    assert page2.startswith("Which chips?\n\n6) SuperYou Chips - Tomato · 40 g · ₹35\n")
-    assert page2.endswith("10) SuperYou Chips - Chaat · 40 g · ₹40\n\nPage 2 of 3") and "\n5) " not in page2
-    assert page3.endswith("12) SuperYou Chips - Chilli · 40 g · ₹42\n\nPage 3 of 3") and "\n11) " in page3
-    assert back2 == page2 and stale.endswith("Page 1 of 3")
+    assert page2.startswith("Which chips?\nTap a number below to pick it.\n\n6) SuperYou Chips - Tomato · 40 g · ₹35\n")
+    assert page2.endswith("10) SuperYou Chips - Chaat · 40 g · ₹40\n\nShowing 6-10 of 12") and "\n5) " not in page2
+    assert page3.endswith("12) SuperYou Chips - Chilli · 40 g · ₹42\n\nShowing 11-12 of 12") and "\n11) " in page3
+    assert back2 == page2 and stale.endswith("Showing 1-5 of 12")
     b2, b3, bback, bstale = f.outbox.edited_buttons
     assert b2 == [[(str(n), f"v:1:{n - 1}") for n in range(6, 11)],
                   [("◂ Back", "v:1:m0"), ("More ▸", "v:1:m2"), ("None of these", "v:1:x")]]
@@ -422,7 +422,7 @@ def test_three_options_fit_one_page_with_no_page_line_or_paging(rig):
         _coffee_search(mp, 3)
         f = run(go())
     (msg,) = [m for m in f.outbox.sent if m.buttons]
-    assert msg.text == ("Which coffee?\n\n1) Brew 1 Coffee · 100 g · ₹101\n2) Brew 2 Coffee · 100 g · ₹102\n"
+    assert msg.text == ("Which coffee?\nTap a number below to pick it.\n\n1) Brew 1 Coffee · 100 g · ₹101\n2) Brew 2 Coffee · 100 g · ₹102\n"
                         "3) Brew 3 Coffee · 100 g · ₹103")
     assert msg.buttons == [[("1", "v:1:0"), ("2", "v:1:1"), ("3", "v:1:2")], [("None of these", "v:1:x")]]
 
@@ -442,8 +442,8 @@ def test_a_twenty_product_search_is_capped_at_fifteen_options_picks_first(rig):
     options = json.loads(rig.conn.execute("SELECT payload_json FROM pending").fetchone()[0])["options"]
     assert len(options) == 15 and [o["name"] for o in options[:3]] == ["Brew 18 Coffee", "Brew 3 Coffee", "Brew 1 Coffee"]
     (msg,) = [m for m in f.outbox.sent if m.buttons]
-    assert msg.text.endswith("Page 1 of 3")
-    assert f.outbox.edited[-1][2].endswith("15) Brew 14 Coffee · 100 g · ₹114\n\nPage 3 of 3")
+    assert msg.text.endswith("Showing 1-5 of 15")
+    assert f.outbox.edited[-1][2].endswith("15) Brew 14 Coffee · 100 g · ₹114\n\nShowing 11-15 of 15")
     assert f.outbox.edited_buttons[-1][1] == [("◂ Back", "v:1:m1"), ("None of these", "v:1:x")]
 
 
@@ -477,10 +477,10 @@ def test_show_me_the_options_gets_the_paged_question_not_a_text_list(rig):
         _coffee_search(mp, 20)
         f = run(go())
     (msg,) = [m for m in f.outbox.sent if m.buttons]
-    assert msg.text == ("Which coffee?\n\n"
+    assert msg.text == ("Which coffee?\nTap a number below to pick it.\n\n"
                         "1) Brew 1 Coffee · 100 g · ₹101\n2) Brew 2 Coffee · 100 g · ₹102\n"
                         "3) Brew 3 Coffee · 100 g · ₹103\n4) Brew 4 Coffee · 100 g · ₹104\n"
-                        "5) Brew 5 Coffee · 100 g · ₹105\n\nPage 1 of 3")
+                        "5) Brew 5 Coffee · 100 g · ₹105\n\nShowing 1-5 of 15")
     assert msg.buttons == [[("1", "v:1:0"), ("2", "v:1:1"), ("3", "v:1:2"), ("4", "v:1:3"), ("5", "v:1:4")],
                            [("More ▸", "v:1:m1"), ("None of these", "v:1:x")]]
     replies = [t for t in f.texts() if t != msg.text]
@@ -771,3 +771,15 @@ def test_update_and_remove_tools_take_number_not_line_id():
     for name in ("update_queue_item", "remove_from_queue"):
         assert "number" in params[name]["properties"] and "line_id" not in params[name]["properties"]
         assert params[name]["required"] == ["number"]
+
+
+def test_variant_text_hint_and_showing_range():
+    from cartmates.domain.pending import variant_text
+    opts = lambda n: [{"name": f"Item {i}", "size": "1 kg", "price": 100 + i, "sku": f"S{i}"} for i in range(1, n + 1)]
+    hint = "Q?\nTap a number below to pick it.\n\n"
+    one = variant_text("Q?", opts(3))
+    assert one.startswith(hint) and "Showing" not in one  # hint on a one-page question, no range
+    assert variant_text("Q?", opts(12), 1).endswith("\n\nShowing 6-10 of 12")
+    assert variant_text("Q?", opts(12), 2).endswith("\n\nShowing 11-12 of 12")
+    last = variant_text("Q?", opts(11), 2)
+    assert last.endswith("\n\nShowing 11 of 11") and "\n10) " not in last
