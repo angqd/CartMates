@@ -152,6 +152,23 @@ Two layers, because a check on the server can't report the server itself being d
   `WATCHDOG_CONTAINER=nope WATCHDOG_STATE_DIR=/tmp/wd WATCHDOG_UPTIME_LOG=/tmp/wd/up.log scripts/watchdog.sh` twice
   (the second run sends "DOWN"), then once without `WATCHDOG_CONTAINER` ("back up"); `rm -r /tmp/wd`.
 
+## Usage report
+
+`scripts/usage_report.py` prints totals across every household: households, members and who messaged, agent turns,
+reply times (p50/p90/p95), tokens and the cached share, estimated model cost, orders and their value, Swiggy calls and
+errors per tool, user reports and uptime. It opens every database read-only and uses only the standard library, so
+run it with the server's python3 while the bot is live:
+
+```
+sudo python3 /opt/cartmates/scripts/usage_report.py --test 1,2
+```
+
+- `--test` lists the household ids that are test groups; they're reported apart from the real ones.
+- It prints totals only: no names, chat ids or message text. From `data/.env` it reads only `AGENT_MODEL`,
+  `USD_INR` and the `LLM_PRICE_*` settings. Cost appears once `LLM_PRICE_IN` and `LLM_PRICE_OUT` are set.
+- Turns, tokens and Swiggy calls start at the release that added `token_usage` and `swiggy_calls` (M10, 5 Dec 2026).
+- Over SSM `send-command`, `cd /opt/cartmates && python3 scripts/usage_report.py --test 1,2`.
+
 ## Backups
 
 - `scripts/backup.sh [label]` copies `registry.db` and every `households/*.db` into
