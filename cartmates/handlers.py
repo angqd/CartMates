@@ -345,8 +345,6 @@ class Handlers:
             return None, "Reports aren't set up here."
         report_id = reports.submit(self.reg, household_id=self.household_id, chat_id=chat_id, user_id=user_id,
                                    user_name=user_name, text=text, turn_refs=reports.last_turns(self.conn))
-        if report_id is None:
-            return None, reports.TOO_MANY
         log.info("report R%d filed by user %s", report_id, user_id)
         if self.alert_chat_id is not None:
             try:  # the report is stored either way
