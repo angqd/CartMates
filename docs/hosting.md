@@ -134,6 +134,37 @@ docker compose -f compose.yml -f compose.prod.yml exec cartmates \
 
 It is safe to run while the bot is running.
 
+## Pause, resume and broadcast
+
+To take groups offline for repairs without stopping the bot. The router reads each household's status on every
+message, so these take effect at once, with no restart. A paused group gets "CartMates is paused in this group for
+repairs. The host will post here when it's back." (at most once per chat every 10 minutes).
+
+```sh
+# Every household: status, chat id, queued lines, last activity (household files opened read-only)
+docker compose -f compose.yml -f compose.prod.yml exec cartmates python -m cartmates.admin households
+
+# Pause by id, or every active household but some. Refuses (and names) any with an order claimed, quoting or
+# checking out; --force pauses them anyway. Broken and deleted households are never touched. Safe to rerun.
+docker compose -f compose.yml -f compose.prod.yml exec cartmates python -m cartmates.admin pause 2 3
+docker compose -f compose.yml -f compose.prod.yml exec cartmates python -m cartmates.admin pause --all-except 1
+
+# Resume by id, or every paused household
+docker compose -f compose.yml -f compose.prod.yml exec cartmates python -m cartmates.admin resume 2 3
+docker compose -f compose.yml -f compose.prod.yml exec cartmates python -m cartmates.admin resume --all
+
+# Post to the groups (default: active households). --dry-run lists the targets without sending.
+docker compose -f compose.yml -f compose.prod.yml exec cartmates python -m cartmates.admin broadcast \
+  "CartMates is back. Thanks for waiting." --status inactive --dry-run
+docker compose -f compose.yml -f compose.prod.yml exec cartmates python -m cartmates.admin broadcast \
+  "CartMates is back. Thanks for waiting." --ids 2 3
+```
+
+- pause and resume print a before/after table of id and status. pause exits 1 if it refused any household.
+- broadcast prints `sent` or `failed: HTTP <code>` (or the error type) per household and exits 1 if any failed.
+  It never prints the bot token.
+- To tell paused groups they're back: broadcast to `--status inactive` first, then `resume --all`.
+
 ## Alerts
 
 Two layers, because a check on the server can't report the server itself being down.
