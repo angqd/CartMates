@@ -10,7 +10,7 @@ from dataclasses import dataclass
 from datetime import datetime, timezone
 
 from cartmates.agent import memory
-from cartmates.domain import pending
+from cartmates.domain import account, pending
 from cartmates.swiggy.names import short_name
 from cartmates.domain.queue import QueueError, item_label, log_event, name_of, now_iso, owner_names, rupees
 from cartmates.swiggy.names import short_name
@@ -27,6 +27,7 @@ IN_FLIGHT = ("claimed", "quoting", "checking_out")
 HISTORY_LIMIT = 10
 HISTORY_ITEMS = 8  # items per order in the agent's order_history list
 UNAVAILABLE = "Swiggy isn't reachable right now, try again in a bit."
+UPI_OFF_TEXT = "Swiggy isn't offering {app} UPI for this account right now."
 
 
 class OrderError(QueueError):
@@ -113,7 +114,8 @@ async def ask_scope(conn: sqlite3.Connection, outbox: Outbox, chat_id: int, repl
 # ---- the proposal ----
 
 def _card_text(conn: sqlite3.Connection, order_id: int, scope: str, proposer: int, lines: list[sqlite3.Row],
-               q: cart.Quote, dropped: list[sqlite3.Row], note: str) -> str:
+               q: cart.Quote, dropped: list[sqlite3.Row], note: str, payable: bool = True,
+               upi_off: str | None = None) -> str:
     who = "the whole queue" if scope == "all" else f"{name_of(conn, proposer)}'s items"
     out = ([note] if note else []) + [f"Order #{order_id}: {who}"]
     for l in lines:
@@ -123,7 +125,12 @@ def _card_text(conn: sqlite3.Connection, order_id: int, scope: str, proposer: in
         out.append("Not available now (still queued): " + ", ".join(_label(l) for l in dropped))
     out += [f"{label}: {text}" for label, text in q.bill_lines]
     out.append(f"To Pay: {rupees(q.to_pay_paise)}")
-    out.append("Payment: pay by UPI now, or cash on delivery")
+    if not payable:
+        out.append(account.PAYMENTS_OFF_TEXT)
+    elif upi_off:
+        out.append(f"Payment: cash on delivery. {upi_off}")
+    else:
+        out.append("Payment: pay by UPI now, or cash on delivery")
     return "\n".join(out)
 
 
@@ -175,22 +182,32 @@ async def quote_scope(conn: sqlite3.Connection, swiggy: SwiggyClient, address_id
 
 
 async def propose(conn: sqlite3.Connection, outbox: Outbox, swiggy: SwiggyClient, address_id: str | None,
-                  chat_id: int, user_id: int, scope: str, reply_to: int | None = None, note: str = "") -> int:
+                  chat_id: int, user_id: int, scope: str, reply_to: int | None = None, note: str = "",
+                  upi_app: str = cart.DEFAULT_UPI_APP) -> int:
     """Quote the scope's lines, post the bill card and return the new order id.
     Raises OrderError for refusals; Swiggy errors propagate."""
     quoted = await quote_scope(conn, swiggy, address_id, user_id, scope)
-    return await create_proposal(conn, outbox, swiggy, chat_id, user_id, quoted, reply_to, note)
+    return await create_proposal(conn, outbox, swiggy, chat_id, user_id, quoted, reply_to, note, upi_app)
 
 
 async def create_proposal(conn: sqlite3.Connection, outbox: Outbox, swiggy: SwiggyClient, chat_id: int,
-                          user_id: int, quoted: Quoted, reply_to: int | None = None, note: str = "") -> int:
+                          user_id: int, quoted: Quoted, reply_to: int | None = None, note: str = "",
+                          upi_app: str = cart.DEFAULT_UPI_APP) -> int:
     """Store the quote as a proposed order (superseding older ones) and post its card."""
     scope, address_id, lines, dropped, q = (quoted.scope, quoted.address_id, quoted.lines, quoted.dropped,
                                             quoted.quote)
-    cod = await cart.cod_available(swiggy)
+    options = await cart.payment_options(swiggy, upi_app)
+    cod, payable = options.cod, options.agent_payments_ok
+    # Swiggy lists methods but not our UPI app: offer Cash only (the executor checks again at Confirm).
+    upi_off = None if options.upi_ok or not payable else UPI_OFF_TEXT.format(app=cart.upi_app_name(upi_app))
+    account.set_payments_off(conn, not payable)
     bill = {"to_pay": q.to_pay_paise, "item_total": q.item_total_paise, "bill": q.bill_lines,
             "unit_prices": {s: sq.unit_paise for s, sq in q.spins.items()}, "price_basis": q.price_basis,
             "cod": cod, "dropped": [l["id"] for l in dropped]}
+    if not payable:
+        bill["agent_payments_ok"] = False
+    # PE1: with agent payments off the order is stored already cancelled, so no tap can ever claim it.
+    status, error = ("proposed", None) if payable else ("cancelled", account.PAYMENTS_OFF_TEXT)
     old_cards: list[int] = []
     with db.transaction(conn):
         for old in conn.execute("SELECT id, card_message_id FROM orders WHERE status='proposed'"):
@@ -198,23 +215,28 @@ async def create_proposal(conn: sqlite3.Connection, outbox: Outbox, swiggy: Swig
         conn.execute("UPDATE orders SET status='superseded' WHERE status='proposed'")
         version = int(conn.execute("SELECT value FROM kv WHERE key='queue_version'").fetchone()[0])
         order_id = conn.execute(
-            "INSERT INTO orders (status, scope, proposed_by, proposed_at, queue_version, bill_json, address_id) "
-            "VALUES ('proposed', ?, ?, ?, ?, ?, ?)",
-            (scope, user_id, now_iso(), version, json.dumps(bill), address_id)).lastrowid
+            "INSERT INTO orders (status, scope, proposed_by, proposed_at, queue_version, bill_json, address_id, error) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+            (status, scope, user_id, now_iso(), version, json.dumps(bill), address_id, error)).lastrowid
         conn.executemany(
             "INSERT INTO order_proposal_lines (order_id, line_id, qty_at_proposal, price_at_proposal_paise) "
             "VALUES (?, ?, ?, ?)",
             [(order_id, l["id"], l["qty"], q.spins[l["spin_id"]].unit_paise) for l in lines])
         log_event(conn, user_id, "order_proposed", {"order_id": order_id, "scope": scope,
                                                     "to_pay": q.to_pay_paise, "cod": cod})
+        if not payable:
+            log_event(conn, "system", "order_status", {"order_id": order_id, "status": "cancelled",
+                                                       "reason": "agent payments off"})
+            remember_outcome(conn, f"order #{order_id} bill shown without Confirm: {account.PAYMENTS_OFF_TEXT}")
     for card in old_cards:
         if card:
             await _try_edit(outbox, chat_id, card, "This proposal was replaced by a newer one.")
-    text = _card_text(conn, order_id, scope, user_id, lines, q, dropped, note)
+    text = _card_text(conn, order_id, scope, user_id, lines, q, dropped, note, payable, upi_off)
     # Swiggy's cod.available flag proved unreliable, so Cash is always offered; a refusal comes back at checkout.
-    buttons: Buttons = [[(f"Pay by UPI {rupees(q.to_pay_paise)}", f"o:{order_id}:u"),
-                         (f"Cash {rupees(q.to_pay_paise)}", f"o:{order_id}:c")],
-                        [("Cancel", f"o:{order_id}:x")]]
+    pay_row = [(f"Cash {rupees(q.to_pay_paise)}", f"o:{order_id}:c")]
+    if not upi_off:
+        pay_row.insert(0, (f"Pay by UPI {rupees(q.to_pay_paise)}", f"o:{order_id}:u"))
+    buttons: Buttons | None = [pay_row, [("Cancel", f"o:{order_id}:x")]] if payable else None
     try:
         message_id = await outbox.send(chat_id, text, reply_to=reply_to, buttons=buttons)
     except Exception:  # no card, so nobody can tap it: cancel the proposal so it can't be claimed or block a new one

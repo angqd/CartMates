@@ -3,7 +3,7 @@ shows delivery as FREE, post an order card. Silent in every other case; never ra
 import logging
 import sqlite3
 
-from cartmates.domain import orders
+from cartmates.domain import account, orders
 from cartmates.domain.orders import OrderError
 from cartmates.domain.queue import queued_total_paise, rupees
 from cartmates.swiggy.client import SwiggyClient
@@ -43,6 +43,8 @@ async def _check(conn, outbox, swiggy, address_id, chat_id, user_id, free_delive
     if total < free_delivery_min * 100 or total <= base:
         return
     if not (swiggy and address_id and logged_in):
+        return
+    if account.flag(conn, account.PAYMENTS_OFF):  # PE1: a card nobody can confirm is no nudge; /order rechecks
         return
     try:
         orders.check_can_propose(conn)  # an unknown or in-flight order
