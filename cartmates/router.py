@@ -27,6 +27,8 @@ IDLE_CHECK_S = 60.0
 UNKNOWN_GROUP = "This group isn't set up yet (chat id {chat_id}). Ask the host to add it."
 PRIVATE_CHAT = "I only work in your household group."
 BROKEN = "This group's data can't be opened right now. The host has been told."
+PAUSED = "CartMates is paused in this group for repairs. The host will post here when it's back."
+PAUSED_EVERY_S = 600.0  # at most one paused reply per chat in this window, so a busy group isn't spammed
 
 MakeHandlers = Callable[[int, sqlite3.Connection, GroupChat], Handlers]
 OpenHousehold = Callable[[int], sqlite3.Connection]
@@ -76,6 +78,7 @@ class LaneRouter:
         self._stopping: set[asyncio.Task] = set()  # lanes stopped for idleness, finishing their last event
         self._broken_logged: set[int] = set()
         self._migrated_from: set[int] = set()  # old ids of chats that became supergroups
+        self._paused_replied: dict[int, float] = {}  # chat id -> clock time of its last paused reply
         self._tasks: list[asyncio.Task] = []
 
     # ---- lifecycle ----
@@ -120,6 +123,9 @@ class LaneRouter:
         status = registry.status(self.reg, hid) if hid is not None else None
         if status == "broken":
             await self._reply_broken(hid, event)
+            return
+        if status == "inactive":  # paused by the host (admin pause); read live, so no restart is needed
+            await self._reply_paused(event)
             return
         if status != "active":
             await self._reply_outside(event, UNKNOWN_GROUP.format(chat_id=event.chat_id))
@@ -240,6 +246,16 @@ class LaneRouter:
             log.error("household %s is broken; its group (chat %s) gets the offline reply",
                       household_id, event.chat_id)
         await self._reply_outside(event, BROKEN)
+
+    async def _reply_paused(self, event: Event) -> None:
+        """A tap always gets its answer (or its spinner hangs); a message gets the reply once per window."""
+        if isinstance(event, Message):
+            now = self._clock()
+            last = self._paused_replied.get(event.chat_id)
+            if last is not None and now - last < PAUSED_EVERY_S:
+                return
+            self._paused_replied[event.chat_id] = now
+        await self._reply_outside(event, PAUSED)
 
     async def _reply_outside(self, event: Event, text: str) -> None:
         """A fixed reply from no household: no LLM, no household file."""
