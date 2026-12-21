@@ -991,6 +991,12 @@ chat instead". It is never used.
 - After 30 days inactive, or right away after `/forget` and a confirmation tap: delete the file and its `-wal`, mark
   the row `deleted`, drop its `chats` rows. The id is never reused. Swiggy has no revoke; the refresh token expires
   within ~30 days.
+- **Before building this: `inactive` is also "paused by the host" today.** `cartmates.admin pause` sets `inactive`
+  so the router sends the paused reply, while the bot is still in the group and the household is kept. That is fine
+  only while the host adds and removes the bot by hand and nothing deletes. M11 must first add a separate `paused`
+  status (a registry migration: SQLite can't change the CHECK, so rebuild `households`), move `pause`, `resume`,
+  `broadcast` and the router to it, and move any household paused at that time from `inactive` to `paused`. Only
+  then turn on `my_chat_member` handling and the 30-day deletion, or a pause over 30 days deletes the household.
 
 ### 17.6 Settings (6)
 
