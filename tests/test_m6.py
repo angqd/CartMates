@@ -229,6 +229,7 @@ def test_logged_out_after_changes_is_not_parked_and_nothing_is_replayed(tmp_path
             texts = f.texts()
             state = pending_login(c)["state"]
             assert pending_login(c)["parked"] == []
+            rig.mcp.valid_token = f"access-{rig.server.counter + 1}"  # Swiggy's MCP accepts the new login (L5 check)
             await f.adapter.on_update(make_update(f"http://localhost:8765/callback?code=abc&state={state}",
                                                   reply_to_bot=True, message_id=21))
             await asyncio.sleep(0.4)

@@ -13,7 +13,7 @@ from telegram.error import NetworkError
 
 from cartmates.agent.errors import TurnFailedAfterChanges, done_so_far
 from cartmates.agent.loop import run_turn
-from cartmates.domain import address, nudge, orders, pending, queue
+from cartmates.domain import account, address, nudge, orders, pending, queue
 from cartmates.domain import group as group_mod
 from cartmates.domain.orders import OrderError
 from cartmates.domain.queue import QueueError
@@ -23,7 +23,8 @@ from cartmates.swiggy import catalog
 from cartmates.swiggy.auth import SwiggyAuth
 from cartmates.swiggy.client import SwiggyClient
 from cartmates.swiggy.names import MOBILE_BUTTON_MAX
-from cartmates.swiggy.errors import LoggedOut, LoggedOutAfterChanges, LoginError, SwiggyToolError, SwiggyUnavailable
+from cartmates.swiggy.errors import (LoggedOut, LoggedOutAfterChanges, LoginError, SwiggyForbidden, SwiggyToolError,
+                                     SwiggyUnavailable, describe)
 from cartmates.telegram.events import CallbackTap, CleanupPending, Event, Message, Recover
 from cartmates.telegram.outbox import Buttons, Outbox
 
@@ -142,6 +143,7 @@ class Handlers:
         self.swiggy = swiggy
         self.llm = llm
         self.free_delivery_min = free_delivery_min
+        self.upi_app = upi_app  # the bill card offers UPI only if Swiggy lists this app (PE1)
         self.llm_missing = llm_missing  # which setting to name when the assistant is off
         self.executor = OrderExecutor(conn, outbox, swiggy, price_tolerance,
                                        upi_app=upi_app, checkout_timeout_s=checkout_timeout_s) if swiggy else None
@@ -166,6 +168,30 @@ class Handlers:
     async def handle(self, event: Event) -> None:
         if event.chat_id != self.group_id:
             return
+        try:
+            await self._handle(event)
+        finally:
+            await self._send_alerts()
+
+    async def _send_alerts(self) -> None:
+        """Owner alerts queued during the event (Swiggy account changes, CK1), sent to ALERT_CHAT_ID after it."""
+        try:
+            alerts = account.take_alerts(self.conn)
+        except Exception as e:
+            log.warning("could not read queued alerts (%s)", type(e).__name__)
+            return
+        if self.alert_chat_id is None:
+            for text in alerts:
+                log.warning("alert not sent (ALERT_CHAT_ID unset): %s", text)
+            return
+        for text in alerts:
+            try:
+                await self.outbox.send(self.alert_chat_id, f"Household {self.household_id}: {text}",
+                                       follow_migration=False)
+            except Exception as e:
+                log.warning("could not send an alert to ALERT_CHAT_ID (%s)", type(e).__name__)
+
+    async def _handle(self, event: Event) -> None:
         if isinstance(event, CleanupPending):
             deleted = pending.delete_expired(self.conn)
             if deleted:
@@ -204,16 +230,19 @@ class Handlers:
                     await self._nudge(before, event.chat_id, event.user_id)
             except LoggedOutAfterChanges as e:
                 # Replaying would repeat what was already done, so nothing is parked.
-                text = await self._logged_out_partway(event, e.actions)
+                text = await self._logged_out_partway(event, e)
             except TurnFailedAfterChanges as e:
                 await self._say_quietly(event, self._failed_partway(e))
                 return
-            except LoggedOut:
-                try:
-                    await self._park(event)
-                    return
-                except SwiggyUnavailable:  # could not even register for a login link
-                    text = UNAVAILABLE
+            except LoggedOut as e:
+                if account.refused_after(self.conn, e):  # L5: a login link would only loop, so nothing is parked
+                    text = account.REFUSED_TEXT
+                else:
+                    try:
+                        await self._park(event)
+                        return
+                    except SwiggyUnavailable:  # could not even register for a login link
+                        text = UNAVAILABLE
             except SwiggyUnavailable:
                 text = UNAVAILABLE
         if text:  # the agent sends its own reply
@@ -377,8 +406,10 @@ class Handlers:
                     await self._nudge(before, tap.chat_id, tap.user_id)
         except OrderError as e:
             await self.outbox.answer_tap(tap.tap_id, str(e), alert=True)
-        except LoggedOut:
-            await self.outbox.answer_tap(tap.tap_id, "Swiggy is logged out. Send /login, then try again.", alert=True)
+        except LoggedOut as e:
+            text = (account.REFUSED_TEXT if account.refused_after(self.conn, e)
+                    else "Swiggy is logged out. Send /login, then try again.")
+            await self.outbox.answer_tap(tap.tap_id, text, alert=True)
         except (SwiggyUnavailable, SwiggyToolError):
             await self.outbox.answer_tap(tap.tap_id, UNAVAILABLE, alert=True)
 
@@ -424,7 +455,7 @@ class Handlers:
         await self.outbox.edit(tap.chat_id, tap.message_id, "Getting a quote...")
         try:
             await orders.propose(self.conn, self.outbox, self.swiggy, self._address(), tap.chat_id,
-                                 tap.user_id, "mine" if choice == "m" else "all")
+                                 tap.user_id, "mine" if choice == "m" else "all", upi_app=self.upi_app)
         except OrderError as e:
             await self.outbox.edit(tap.chat_id, tap.message_id, str(e))
             return
@@ -591,7 +622,7 @@ class Handlers:
                 await orders.ask_scope(self.conn, self.outbox, event.chat_id, event.message_id, event.user_id)
             else:
                 await orders.propose(self.conn, self.outbox, self.swiggy, self._address(), event.chat_id,
-                                     event.user_id, arg or "all", event.message_id)
+                                     event.user_id, arg or "all", event.message_id, upi_app=self.upi_app)
         except OrderError as e:
             return str(e)
         except SwiggyToolError:
@@ -652,6 +683,10 @@ class Handlers:
         login_text = kv.get("auth_state")
         if login_text == "logged_in" and self.auth and self.auth.access_expired():
             login_text = "logged in (needs a refresh; /login checks it)"
+        if account.REFUSED in kv:
+            login_text = "refused: Swiggy blocks bot access for this account (order in the Swiggy app)"
+        if account.PAYMENTS_OFF in kv:
+            warn += "\nSwiggy has turned off ordering through the bot for this account; order in the Swiggy app."
         return (
             f"Swiggy login: {login_text}\n"
             f"Swiggy address: {await self._address_text()}\n"
@@ -726,9 +761,12 @@ class Handlers:
             return login, False
         return await self._create_login(event.user_id), True
 
-    async def _logged_out_partway(self, event: Message, actions: list[str]) -> str:
+    async def _logged_out_partway(self, event: Message, e: LoggedOutAfterChanges) -> str:
         """Swiggy logged out after the agent changed the queue. Post the login link if none is pending,
         and say what was done; the person repeats the rest after logging in."""
+        actions = e.actions
+        if account.refused_after(self.conn, e):  # L5: no login link, it would only loop
+            return "I already did: " + "; ".join(actions) + ". Then Swiggy stopped answering. " + account.REFUSED_TEXT
         try:
             login, fresh = await self._login_ready(event)
             if fresh:
@@ -759,6 +797,8 @@ class Handlers:
             await self.outbox.send(event.chat_id, UNAVAILABLE, reply_to=event.message_id)
             return
         self.conn.execute("DELETE FROM pending WHERE id=?", (login["id"],))
+        if not await self._login_works():
+            return await self._login_refused(event)
         await self.outbox.send(event.chat_id, f"Logged in to Swiggy ✅ (by {event.display_name})",
                                reply_to=event.message_id)
         if not self._address():
@@ -773,6 +813,34 @@ class Handlers:
         for parked in p["parked"]:
             self._replaying.add(parked["message_id"])
             await self.resubmit(Message(**parked))
+
+    async def _login_works(self) -> bool:
+        """L5: one read-only MCP call with the new token before announcing the login. Swiggy's OAuth server can
+        issue tokens its MCP server then refuses. Only a refusal (401 after a refresh, or 403) counts as failure;
+        any other error announces the login as before."""
+        if not self.swiggy:
+            return True
+        try:
+            await self.swiggy.call("get_addresses", {"page": 1})
+        except (LoggedOut, SwiggyForbidden) as e:
+            log.warning("swiggy login: the check call was refused (%s)", describe(e))
+            return False
+        except Exception as e:
+            log.warning("swiggy login: the check call failed (%s); announcing the login anyway", describe(e))
+        account.set_refused(self.conn, False)
+        account.mark_login_ok(self.conn)
+        return True
+
+    async def _login_refused(self, event: Message) -> None:
+        """Swiggy took the code but its MCP refuses the token. Don't announce a login, forget the token, and say
+        that logging in again won't help. Parked messages are dropped: replaying them would hit the same wall."""
+        self.auth.log_out()
+        account.set_refused(self.conn, True)
+        await self.outbox.send(event.chat_id, account.REFUSED_TEXT, reply_to=event.message_id)
+        try:
+            await self.outbox.delete(event.chat_id, event.message_id)
+        except Exception:
+            log.info("could not delete the pasted message (is the bot an admin?)")
 
     # ---- logout ----
 

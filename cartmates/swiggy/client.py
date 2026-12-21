@@ -15,7 +15,7 @@ from mcp.shared.exceptions import MCPError
 from cartmates import tracing
 from cartmates.store import usage
 from cartmates.swiggy.auth import SwiggyAuth
-from cartmates.swiggy.errors import LoggedOut, SwiggyToolError, SwiggyUnavailable
+from cartmates.swiggy.errors import LoggedOut, SwiggyForbidden, SwiggyToolError, SwiggyUnavailable, TokenRejected
 
 log = logging.getLogger(__name__)
 
@@ -213,7 +213,7 @@ class SwiggyClient:
                 if err.status == 401:
                     if refreshed:
                         self.auth.mark_logged_out()
-                        raise LoggedOut("Swiggy still rejects the token") from None
+                        raise TokenRejected("Swiggy still rejects the token") from None
                     # Retrying is safe here only because a 401 means the server rejected the
                     # request before executing it. Checkout also passes retry_rate_limit=False.
                     refreshed = True
@@ -224,5 +224,7 @@ class SwiggyClient:
                     rate_retries += 1
                     sp.add_event("rate_limited", {"retry": rate_retries})
                     await self._sleep(min(err.retry_after or 2 * rate_retries, 30))
+                elif err.status == 403:
+                    raise SwiggyForbidden(str(err)) from None
                 else:
                     raise SwiggyUnavailable(str(err)) from None

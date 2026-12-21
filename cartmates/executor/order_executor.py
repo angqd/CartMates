@@ -11,12 +11,12 @@ from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 
 from cartmates import tracing
-from cartmates.domain import address, orders
+from cartmates.domain import account, address, orders
 from cartmates.domain.orders import OrderError
 from cartmates.domain.queue import log_event, name_of, now_iso, rupees
 from cartmates.swiggy import cart
 from cartmates.swiggy.client import SwiggyClient
-from cartmates.swiggy.errors import LoggedOut, SwiggyToolError
+from cartmates.swiggy.errors import LoggedOut, SwiggyToolError, describe
 from cartmates.telegram.events import CallbackTap
 from cartmates.telegram.outbox import Outbox, UrlButton
 
@@ -31,7 +31,8 @@ POLL_GRACE_S = 15.0    # polling goes on this long past Swiggy's own payment win
 REFUSAL_MARKERS = ("failed to create order", "not eligible")
 WINDOW_CLOSED_TEXT = ("Payment window closed, nothing was ordered. If you paid anyway, Swiggy refunds it within "
                       "~4 days. If the order shows up in the Swiggy app, run /resolve {id} placed.")
-UPI_NAMES = {"gpay": "GPay", "phonepe": "PhonePe", "paytm": "Paytm", "bhim": "BHIM"}
+AMOUNT_MISMATCH_TEXT = ("Swiggy's payment amount ({charged}) doesn't match the bill ({bill}), so I stopped. "
+                        "Nothing was charged.")
 
 
 @dataclass
@@ -125,11 +126,8 @@ class OrderExecutor:
         try:
             q = await cart.quote(self.swiggy, now_addr,
                                  [(l["spin_id"], l["sku_id"], l["qty_at_proposal"]) for l in proposal])
-        except LoggedOut:
-            self._move(order_id, "superseded", LOGGED_OUT_TEXT)
-            await self._card(order, f"Order #{order_id} not placed: {LOGGED_OUT_TEXT}.", tapper)
-            await self.outbox.send(tapper.chat_id, f"{LOGGED_OUT_TEXT}.")
-            return
+        except LoggedOut as e:
+            return await self._logged_out(order, tapper, e)
         bill = json.loads(order["bill_json"] or "{}")
         if q.unavailable:
             names = ", ".join(l["name"] for l in proposal if l["spin_id"] in q.unavailable)
@@ -139,6 +137,17 @@ class OrderExecutor:
             await self._reproposal(order, tapper, f"The total rose from {rupees(bill.get('to_pay', 0))} "
                                                   f"to {rupees(q.to_pay_paise)}.")
             return
+        try:
+            options = await self._payment_options(order_id)
+        except LoggedOut as e:
+            return await self._logged_out(order, tapper, e)
+        if not options.agent_payments_ok:  # PE1: checkout would fail or charge another cart; nothing attempted
+            return await self._failed(order, tapper, account.PAYMENTS_OFF_TEXT)
+        if method == "upi" and not options.upi_ok:  # Swiggy lists methods, and our UPI app isn't one of them
+            why = orders.UPI_OFF_TEXT.format(app=_app_name(self.upi_app))
+            log.warning("order #%s: %s No checkout", order_id, why)
+            return await self._failed(order, tapper, f"{why} Nothing was ordered. Run /order again and pay "
+                                                     "cash, or order in the Swiggy app.")
         self._move(order_id, "checking_out")
         # The exact total sent to checkout, so verify can match on it even after a restart.
         self.conn.execute("UPDATE orders SET bill_json=json_set(COALESCE(bill_json, '{}'), '$.checkout_to_pay', ?) "
@@ -159,6 +168,30 @@ class OrderExecutor:
         await self._announce_placed(order_id, tapper, swiggy_id, q.to_pay_paise, method)
 
     # ---- steps ----
+
+    async def _logged_out(self, order: sqlite3.Row, tapper: CallbackTap, e: LoggedOut) -> None:
+        order_id = order["id"]
+        self._move(order_id, "superseded", LOGGED_OUT_TEXT)
+        await self._card(order, f"Order #{order_id} not placed: {LOGGED_OUT_TEXT}.", tapper)
+        # L5: right after a login, a rejected token means Swiggy refuses the account; "log in" would only loop.
+        text = account.REFUSED_TEXT if account.refused_after(self.conn, e) else f"{LOGGED_OUT_TEXT}."
+        await self.outbox.send(tapper.chat_id, text)
+
+    async def _payment_options(self, order_id: int) -> cart.PaymentOptions:
+        """Ask Swiggy again right before checkout (PE1). Only Swiggy's own answer stops the order; if the check
+        itself fails (other than a logout), checkout goes ahead as before."""
+        try:
+            options = await cart.payment_options(self.swiggy, self.upi_app)
+        except LoggedOut:
+            raise
+        except Exception as e:
+            log.warning("order #%s: payment options check failed (%s), going on", order_id, describe(e))
+            return cart.PaymentOptions(cod=True, agent_payments_ok=True)
+        account.set_payments_off(self.conn, not options.agent_payments_ok)
+        if not options.agent_payments_ok:
+            log.warning("order #%s: Swiggy says agent payments are off for this account; no checkout", order_id)
+            tracing.event("agent_payments_off", order_id=order_id)
+        return options
 
     def _stale_reason(self, proposal: list[sqlite3.Row]) -> str | None:
         for l in proposal:
@@ -196,7 +229,7 @@ class OrderExecutor:
             self.checkout_error = f"{type(e).__name__}: {str(e)[:300]}" if str(e) else type(e).__name__
             refused = isinstance(e, SwiggyToolError) and any(m in str(e).casefold() for m in REFUSAL_MARKERS)
             reason = str(e)[:300]
-            log.warning("order #%s: checkout did not confirm (%s), verifying", order["id"], self.checkout_error)
+            log.warning("order #%s: checkout did not confirm (%s), verifying", order["id"], describe(e))
         else:  # outside the handler above: nothing in the payment flow may be mistaken for a checkout error
             if pending:
                 return await self._pay_upi(order, proposal, tapper, q, pending)
@@ -204,7 +237,7 @@ class OrderExecutor:
         try:
             swiggy_id = await self._verify(order, proposal)
         except Exception as e:  # including LoggedOut: we can't tell, so a human must
-            log.warning("order #%s: verify failed (%s)", order["id"], type(e).__name__)
+            log.warning("order #%s: verify failed (%s)", order["id"], describe(e))
             return Outcome("unknown")
         if swiggy_id:
             return Outcome("placed", swiggy_id)
@@ -236,6 +269,12 @@ class OrderExecutor:
             swiggy_id, json.dumps({"orderId": swiggy_id, "paasId": paas_id,
                                    "transactionId": pending.get("transactionId"),
                                    "bridgeUrl": pending["bridgeUrl"], "windowMs": window_ms}), order_id))
+        # CK1: the amount Swiggy will charge must be this bill's, or the link pays for some other cart.
+        charged = cart.upi_amount_paise(pending)
+        if charged is None:
+            log.warning("order #%s: could not read the UPI amount from checkout; sending the pay link anyway", order_id)
+        elif abs(charged - q.to_pay_paise) > TOTAL_SLACK_PAISE:
+            return await self._amount_mismatch(order, swiggy_id, paas_id, charged, q.to_pay_paise)
         total = rupees(q.to_pay_paise)
         app = _app_name(self.upi_app)
         pay_id = await self.outbox.send(
@@ -256,7 +295,7 @@ class OrderExecutor:
             try:
                 st = await cart.payment_status(self.swiggy, paas_id, swiggy_id)
             except Exception as e:  # keep polling: the window decides
-                log.warning("order #%s: payment status check failed (%s)", order_id, type(e).__name__)
+                log.warning("order #%s: payment status check failed (%s)", order_id, describe(e))
                 st = {}
             status = cart.status_of(st) or last
             if status != last:
@@ -274,12 +313,28 @@ class OrderExecutor:
             await self.sleep(interval_s)
         return await self._window_closed(order, proposal, tapper, pay_id, swiggy_id, paas_id)
 
+    async def _amount_mismatch(self, order: sqlite3.Row, swiggy_id: str, paas_id: str, charged: int,
+                               bill: int) -> Outcome:
+        """No pay link went out. confirm_order finalises the unpaid order on Swiggy's side, as after a closed
+        window; nobody could pay, so the order is failed and its lines stay queued."""
+        order_id = order["id"]
+        log.warning("order #%s: Swiggy's UPI amount %s doesn't match the bill %s; pay link not sent",
+                    order_id, rupees(charged), rupees(bill))
+        tracing.event("amount_mismatch", order_id=order_id, charged_paise=charged, bill_paise=bill)
+        try:
+            await cart.confirm_order(self.swiggy, swiggy_id, paas_id)
+        except Exception as e:
+            log.warning("order #%s: confirm_order after the amount mismatch failed (%s)", order_id, describe(e))
+        account.queue_alert(self.conn, f"Order #{order_id}: Swiggy's UPI amount {rupees(charged)} doesn't match "
+                                       f"the bill {rupees(bill)}. Pay link not sent, order failed (CK1).")
+        return Outcome("failed", text=AMOUNT_MISMATCH_TEXT.format(charged=rupees(charged), bill=rupees(bill)))
+
     async def _paid(self, order, proposal, tapper, pay_id: int, swiggy_id: str, paas_id: str) -> Outcome:
         tracing.event("paid", order_id=order["id"])
         try:
             await cart.confirm_order(self.swiggy, swiggy_id, paas_id)
         except Exception as e:
-            log.warning("order #%s: confirm_order failed (%s), verifying", order["id"], type(e).__name__)
+            log.warning("order #%s: confirm_order failed (%s), verifying", order["id"], describe(e))
             try:
                 found = await self._verify(order, proposal)
             except Exception:
@@ -299,11 +354,11 @@ class OrderExecutor:
         try:
             await cart.confirm_order(self.swiggy, swiggy_id, paas_id)  # finalises the order as failed if unpaid
         except Exception as e:
-            log.warning("order #%s: confirm_order after the window failed (%s)", order_id, type(e).__name__)
+            log.warning("order #%s: confirm_order after the window failed (%s)", order_id, describe(e))
         try:
             found = await self._verify(order, proposal)
         except Exception as e:
-            log.warning("order #%s: verify failed (%s)", order_id, type(e).__name__)
+            log.warning("order #%s: verify failed (%s)", order_id, describe(e))
             await self._edit_pay(tapper.chat_id, pay_id, "Payment window closed. I couldn't check the result.")
             return Outcome("unknown", text="payment window closed and the result could not be checked")
         if found:
@@ -378,7 +433,7 @@ class OrderExecutor:
             try:
                 found = await self._verify(order, orders.proposal_lines(self.conn, order_id))
             except Exception as e:  # logged out, unreachable, odd answer: a human must
-                log.warning("order #%s: recovery check failed (%s)", order_id, type(e).__name__)
+                log.warning("order #%s: recovery check failed (%s)", order_id, describe(e))
         if not found:
             await self._say(chat_id, order["card_message_id"], f"Order #{order_id}: unknown, see below.")
             await self.outbox.send(
@@ -415,11 +470,12 @@ class OrderExecutor:
         await self._card(order, f"Order #{order_id} not placed: {reason} Fresh bill below.", tapper)
         try:
             await orders.propose(self.conn, self.outbox, self.swiggy, self.address_id, tapper.chat_id,
-                                 order["proposed_by"], order["scope"], note=f"Updated: {reason}")
+                                 order["proposed_by"], order["scope"], note=f"Updated: {reason}",
+                                 upi_app=self.upi_app)
         except OrderError as e:
             await self.outbox.send(tapper.chat_id, f"Nothing was ordered. {e}")
         except Exception as e:  # Swiggy trouble while re-quoting; the order itself is already closed
-            log.warning("order #%s: could not re-propose (%s)", order_id, type(e).__name__)
+            log.warning("order #%s: could not re-propose (%s)", order_id, describe(e))
             await self.outbox.send(tapper.chat_id, f"Nothing was ordered, and I couldn't get a fresh bill "
                                                    f"({type(e).__name__}). Run /order again.")
 
@@ -481,5 +537,4 @@ def _pending_payment(result) -> dict | None:
 
 
 def _app_name(upi_app: str) -> str:
-    scheme = upi_app.split(":")[0].casefold()
-    return UPI_NAMES.get(scheme, scheme.capitalize() or "UPI")
+    return cart.upi_app_name(upi_app)

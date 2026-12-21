@@ -304,6 +304,16 @@ Decisions taken when M4 started (2026-11-05). Response shapes come from the POC 
   If anything was dropped, quote once more without it so the bill is exact.
 - **COD check:** `get_payment_options` → `cod.available`. If COD is unavailable, the card shows the bill
   without a Confirm button.
+- **Agent payments off (PE1, 2026-12-21):** the same call also says whether Swiggy lets agents pay for this
+  account. Swiggy's docs say "allMethods: Only offer methods returned here", so `agenticPaymentEligible: false`
+  or an empty `allMethods` list counts as off; the older answer shape (`platforms`, neither key) counts as on. If
+  `allMethods` lists methods but not the `UPI_APP` app, the card offers Cash only and a UPI Confirm fails before
+  checkout. When off, the card shows the bill with no buttons and the line "Swiggy has turned off ordering
+  through the bot for this account. Order in the Swiggy app for now.", and the order is stored as `cancelled`, so
+  no tap can claim it. The executor asks again right before checkout; if off, it skips checkout and the order
+  becomes `failed` with the same text (not `unknown`: nothing was attempted). A failing check does not block. The
+  state is a kv flag; each change sends one alert to `ALERT_CHAT_ID`, and the free-delivery nudge is skipped while
+  it is off. `/status` shows it.
 - **Card:**
   - Contents: lines with owners, Swiggy's bill lines, To Pay, and buttons *Confirm (COD) ₹X* / *Cancel*.
   - Callback data: `o:<order_id>:c` or `o:<order_id>:x`. Scope buttons use `s:<pending_id>:m|a`.
@@ -403,6 +413,11 @@ Added on 2026-11-05. Response shapes are in `instamart_poc/results/calls/2026102
   - Expected answer: `status: PENDING_PAYMENT` with `orderId`, `paasId`, `bridgeUrl`, `pollingIntervalInMs` and
     `maxTimeToPollForInMs`. Store them in `payment_json` and Swiggy's `orderId` on the order.
   - Any other answer goes to the verify path, as in 7.1.
+  - **Amount check (CK1, 2026-12-21):** the amount Swiggy will charge is `am=` in `upiIntentUrl`. If it differs
+    from the checkout's quoted To Pay by more than ₹1, no pay link is sent: `confirm_order` is called once (as
+    when the window closes) so Swiggy finalises the unpaid order, the order is `failed` with "Swiggy's payment
+    amount (₹X) doesn't match the bill (₹Y), so I stopped. Nothing was charged.", and `ALERT_CHAT_ID` is alerted.
+    An unreadable amount logs a warning and goes on as before.
 - **Pay message:** posted at once, replying to the card:
   - text: "<Name>: pay ₹X in the next 60 s. Don't pay after the button disappears."
   - one URL button, *Pay ₹X in <app>*, linking to `bridgeUrl`. The https link is used because Telegram buttons
@@ -472,6 +487,8 @@ who it is owed to (the orderer).
   - A question or card that fails to send leaves no trace: `ask_variant` and the scope question delete their pending
     row, and a bill-card proposal whose card never posted is marked `cancelled`. The error then propagates as above.
   - The lane's "Something went wrong, try again." stays as a last resort for anything else.
+- **Swiggy error details in logs (LG1, 2026-12-21):** executor warnings log the exception class, Swiggy's message
+  cut to 200 characters with links and token-like strings redacted, and its `ERR-XXXX-XXXX` report id when present.
 - **Telegram network errors:**
   - `start_polling(error_callback=...)` logs a single WARNING line ("telegram polling: NetworkError: …")
     instead of a full traceback.
@@ -507,6 +524,15 @@ localhost redirect.
 Posting this in the group is acceptable: the code is single-use, short-lived and useless without the
 verifier, which never leaves the bot. Tokens are stored in the volume with file mode 0600. Access lasts
 ~5 days and refresh ~30 days (rotating), so a login is needed about once a month.
+
+**Login check (L5, 2026-12-21):** after the code exchange, one read-only `get_addresses` call runs with the new
+token before "Logged in ✅" is posted. If Swiggy's MCP refuses it (401 even after a refresh, or 403), the login is
+not announced, the tokens are dropped, a kv flag records the refusal (`/status` shows it), the group is told
+"Swiggy accepted the login, but it's refusing bot access for this account. Logging in again won't help; order in
+the Swiggy app for now.", and `ALERT_CHAT_ID` is alerted. A token rejected after a refresh within 10 minutes of a
+checked login sets the same flag and gets the same reply instead of a new login link, which would only loop. While
+the flag is set, a logged-out request gets that reply instead of a link; an explicit `/login` still tries, and a
+login that passes the check clears the flag.
 
 Built on the MCP SDK's `OAuthClientProvider`, as in the POC. The redirect handler posts to Telegram, and the
 callback handler waits for the pasted URL instead of running a local HTTP server.

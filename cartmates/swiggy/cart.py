@@ -1,8 +1,10 @@
-"""Cart quotes, the COD check, checkout and recent orders on top of SwiggyClient.
+"""Cart quotes, payment options, checkout and recent orders on top of SwiggyClient.
 Money is parsed into integer paise. update_cart overwrites the host's own Instamart cart (accepted)."""
+import re
 from dataclasses import dataclass, field
 from datetime import datetime
 from decimal import ROUND_HALF_UP, Decimal, InvalidOperation
+from urllib.parse import parse_qs, urlparse
 
 from cartmates.swiggy.client import SwiggyClient
 
@@ -123,9 +125,80 @@ async def quote(client: SwiggyClient, address_id: str, lines) -> Quote:
     return read_quote(data, address_id, merged)
 
 
+DEFAULT_UPI_APP = "gpay://upi/"
+UPI_NAMES = {"gpay": "GPay", "phonepe": "PhonePe", "paytm": "Paytm", "bhim": "BHIM"}
+
+
+def upi_app_name(upi_app: str) -> str:
+    scheme = upi_app.split(":")[0].casefold()
+    return UPI_NAMES.get(scheme, scheme.capitalize() or "UPI")
+
+
+@dataclass(frozen=True)
+class PaymentOptions:
+    cod: bool
+    agent_payments_ok: bool  # PE1: False when Swiggy offers the bot no way to pay at all
+    upi_ok: bool = True      # False when Swiggy lists methods but not the bot's UPI app
+
+
+def _strings(value):
+    if isinstance(value, str):
+        yield value
+    elif isinstance(value, dict):
+        for v in value.values():
+            yield from _strings(v)
+    elif isinstance(value, list):
+        for v in value:
+            yield from _strings(v)
+
+
+def _offers(method, upi_app: str) -> bool:
+    """Does one allMethods entry name our UPI app? Swiggy's entry shape is unrecorded, so any string in it counts:
+    the intentApp itself ("gpay://upi/"), a prefix of it with a scheme ("gpay://"), or the bare scheme ("gpay")."""
+    app = upi_app.casefold().strip()
+    scheme = app.split(":")[0]
+    for text in _strings(method):
+        text = text.casefold().strip()
+        if text and (text == scheme or text.startswith(app) or ("://" in text and app.startswith(text))):
+            return True
+    return False
+
+
+def read_payment_options(data, upi_app: str = DEFAULT_UPI_APP) -> PaymentOptions:
+    """Swiggy's docs: "allMethods: Only offer methods returned here." So:
+    - agenticPaymentEligible: false, or an allMethods list that is empty: no agent payments at all (PE1);
+    - allMethods non-empty but without our UPI app: UPI is unavailable (cash may still work);
+    - the old shape ({"platforms": ...}, no allMethods and no agenticPaymentEligible) counts as fine."""
+    data = data if isinstance(data, dict) else {}
+    methods = data.get("allMethods")
+    listed = isinstance(methods, list)
+    ok = data.get("agenticPaymentEligible") is not False and not (listed and not methods)
+    upi_ok = ok and (not listed or any(_offers(m, upi_app) for m in methods))
+    return PaymentOptions(cod=(data.get("cod") or {}).get("available") is True, agent_payments_ok=ok, upi_ok=upi_ok)
+
+
+async def payment_options(client: SwiggyClient, upi_app: str = DEFAULT_UPI_APP) -> PaymentOptions:
+    return read_payment_options(await client.call("get_payment_options", {}), upi_app)
+
+
 async def cod_available(client: SwiggyClient) -> bool:
-    data = await client.call("get_payment_options", {})
-    return (data.get("cod") or {}).get("available") is True
+    return (await payment_options(client)).cod
+
+
+def upi_amount_paise(result) -> int | None:
+    """What a UPI checkout will charge: `am=` in upiIntentUrl (e.g. "...&am=327.00&..."). None if absent or
+    unreadable. Only the amount is read; the link itself must never be logged."""
+    url = result.get("upiIntentUrl") if isinstance(result, dict) else None
+    if not isinstance(url, str):
+        return None
+    am = parse_qs(urlparse(url).query).get("am", [""])[0]
+    if not am:
+        found = re.search(r"[?&]am=([0-9.]+)", url)  # some schemes (gpay://upi/pay?...) parse oddly
+        am = found.group(1) if found else ""
+    try:
+        return parse_paise(am) if am else None
+    except CartError:
+        return None
 
 
 async def checkout_cod(client: SwiggyClient, address_id: str) -> dict:
